@@ -1,0 +1,329 @@
+package com.novabuild.app.domain
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.novabuild.app.data.LocalDataStore
+import com.novabuild.app.data.PreferencesStore
+import com.novabuild.app.model.AppNotification
+import com.novabuild.app.model.BuildStage
+import com.novabuild.app.model.NotificationCategory
+import com.novabuild.app.model.OperationStatus
+import com.novabuild.app.model.StageStatus
+import com.novabuild.app.network.ApiException
+import com.novabuild.app.network.GitHubApiClient
+import com.novabuild.app.notifications.NotificationHelper
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+
+class BuildMonitorWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    companion object {
+        const val KEY_RECORD_ID = "record_id"
+        const val KEY_OWNER = "owner"
+        const val KEY_REPO = "repo"
+        const val KEY_BRANCH = "branch"
+
+        fun enqueue(context: Context, recordId: String, owner: String, repo: String, branch: String) {
+            val input = Data.Builder()
+                .putString(KEY_RECORD_ID, recordId)
+                .putString(KEY_OWNER, owner)
+                .putString(KEY_REPO, repo)
+                .putString(KEY_BRANCH, branch)
+                .build()
+            val req = OneTimeWorkRequestBuilder<BuildMonitorWorker>()
+                .setInputData(input)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork("nova_build_monitor_$recordId", ExistingWorkPolicy.REPLACE, req)
+        }
+    }
+
+    override suspend fun doWork(): Result {
+        val recordId = inputData.getString(KEY_RECORD_ID) ?: return Result.failure()
+        val owner = inputData.getString(KEY_OWNER) ?: return Result.failure()
+        val repo = inputData.getString(KEY_REPO) ?: return Result.failure()
+        val branch = inputData.getString(KEY_BRANCH) ?: "main"
+
+        val prefs = PreferencesStore(applicationContext)
+        val localStore = LocalDataStore(applicationContext)
+        val api = GitHubApiClient()
+
+        val token = prefs.getGitHubToken()
+        if (token.isBlank()) return Result.failure()
+
+        val notifSettings = prefs.notificationSettingsFlow.first()
+        var currentRecord = localStore.records.value.firstOrNull { it.id == recordId } ?: return Result.failure()
+
+        var attempts = 0
+        val maxAttempts = 180 // up to ~15 minutes at 5s interval
+
+        while (attempts < maxAttempts && !isStopped) {
+            attempts++
+            try {
+                var runId = currentRecord.runId
+                if (runId == 0L) {
+                    val runs = api.listWorkflowRuns(token, owner, repo, branch)
+                    val matched = runs.firstOrNull {
+                        it.status != "completed" || attempts <= 4
+                    } ?: runs.firstOrNull()
+                    if (matched != null) {
+                        runId = matched.id
+                        currentRecord = currentRecord.copy(
+                            runId = matched.id,
+                            runNumber = matched.runNumber,
+                            actionsUrl = matched.htmlUrl
+                        )
+                    }
+                }
+
+                if (runId != 0L) {
+                    val run = api.getWorkflowRun(token, owner, repo, runId)
+                    val jobs = api.listRunJobs(token, owner, repo, runId)
+                    val updatedStages = mapJobsToStages(currentRecord.stages, run.status, run.conclusion, jobs.firstOrNull()?.steps.orEmpty())
+                    val completedCount = updatedStages.count { it.status == StageStatus.COMPLETED }
+                    val progress = ((completedCount * 100) / updatedStages.size.coerceAtLeast(1)).coerceIn(30, 99)
+
+                    if (run.status == "completed") {
+                        if (run.conclusion == "success") {
+                            val artifacts = api.listRunArtifacts(token, owner, repo, runId).filter { !it.expired }
+                            val releases = try {
+                                api.listReleases(token, owner, repo)
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                            val apkRelease = releases.firstOrNull { rel ->
+                                rel.assets.any { it.name.endsWith(".apk", ignoreCase = true) }
+                            }
+                            val apkAsset = apkRelease?.assets?.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                            val apkArtifact = artifacts.firstOrNull {
+                                it.name.contains("apk", ignoreCase = true)
+                            } ?: artifacts.firstOrNull()
+
+                            if (apkAsset == null && apkArtifact == null) {
+                                val failMsg = "Workflow finished without an APK artifact or Release asset."
+                                val failed = currentRecord.copy(
+                                    status = OperationStatus.FAILED,
+                                    errorMessage = failMsg,
+                                    finishedAt = System.currentTimeMillis(),
+                                    stages = updatedStages.map {
+                                        if (it.id == "extract" || it.id == "upload_apk") it.copy(status = StageStatus.FAILED) else it
+                                    }
+                                )
+                                localStore.upsertRecord(failed)
+                                updateProjectStatus(localStore, failed)
+                                return Result.success()
+                            }
+
+                            val finalRecord = currentRecord.copy(
+                                status = OperationStatus.SUCCESS,
+                                runId = run.id,
+                                runNumber = run.runNumber,
+                                actionsUrl = run.htmlUrl,
+                                releaseUrl = apkRelease?.htmlUrl.orEmpty(),
+                                apkDownloadUrl = apkAsset?.browserDownloadUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                                apkApiDownloadUrl = apkAsset?.apiUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                                apkFileName = apkAsset?.name ?: "${apkArtifact?.name ?: currentRecord.projectName}.apk",
+                                apkSizeBytes = apkAsset?.size ?: apkArtifact?.sizeInBytes ?: 0L,
+                                apkVersion = apkRelease?.tagName.orEmpty(),
+                                apkSourceLabel = if (apkAsset != null) "GitHub Release" else "GitHub Actions Artifact",
+                                progressPercent = 100,
+                                finishedAt = System.currentTimeMillis(),
+                                stages = currentRecord.stages.map { it.copy(status = StageStatus.COMPLETED) }
+                            )
+                            localStore.upsertRecord(finalRecord)
+                            updateProjectStatus(localStore, finalRecord)
+
+                            localStore.addNotification(
+                                AppNotification(
+                                    id = "notif_${System.currentTimeMillis()}",
+                                    category = NotificationCategory.APK_READY,
+                                    title = "${finalRecord.projectName} APK Ready",
+                                    message = "${finalRecord.apkFileName} (${finalRecord.apkSourceLabel})",
+                                    relatedRecordId = finalRecord.id
+                                )
+                            )
+                            if (notifSettings.enabled && notifSettings.buildSuccess) {
+                                NotificationHelper.showNotification(
+                                    applicationContext,
+                                    NotificationHelper.CHANNEL_BUILDS,
+                                    finalRecord.id.hashCode(),
+                                    "Nova Build: ${finalRecord.projectName}",
+                                    "APK built successfully! Tap to download ${finalRecord.apkFileName}."
+                                )
+                            }
+                            return Result.success()
+                        } else {
+                            val failedStep = jobs.firstOrNull()?.steps?.firstOrNull { it.conclusion == "failure" }?.name
+                            val jobId = jobs.firstOrNull()?.id ?: 0L
+                            val logs = if (jobId != 0L) api.getJobLogsTail(token, owner, repo, jobId) else ""
+                            val errMsg = buildString {
+                                append("GitHub Actions conclusion: ${run.conclusion}")
+                                if (!failedStep.isNullOrBlank()) append(" (Failed step: $failedStep)")
+                            }
+                            val failedRecord = currentRecord.copy(
+                                status = OperationStatus.FAILED,
+                                runId = run.id,
+                                runNumber = run.runNumber,
+                                actionsUrl = run.htmlUrl,
+                                errorMessage = errMsg,
+                                logsExcerpt = logs,
+                                finishedAt = System.currentTimeMillis(),
+                                stages = updatedStages.map {
+                                    if (it.status == StageStatus.RUNNING) it.copy(status = StageStatus.FAILED) else it
+                                }
+                            )
+                            localStore.upsertRecord(failedRecord)
+                            updateProjectStatus(localStore, failedRecord)
+
+                            localStore.addNotification(
+                                AppNotification(
+                                    id = "notif_${System.currentTimeMillis()}",
+                                    category = NotificationCategory.BUILD_FAILED,
+                                    title = "${failedRecord.projectName} Build Failed",
+                                    message = errMsg,
+                                    relatedRecordId = failedRecord.id
+                                )
+                            )
+                            if (notifSettings.enabled && notifSettings.buildFailure) {
+                                NotificationHelper.showNotification(
+                                    applicationContext,
+                                    NotificationHelper.CHANNEL_BUILDS,
+                                    failedRecord.id.hashCode(),
+                                    "Build Failed: ${failedRecord.projectName}",
+                                    errMsg
+                                )
+                            }
+                            return Result.success()
+                        }
+                    } else {
+                        currentRecord = currentRecord.copy(
+                            runId = run.id,
+                            runNumber = run.runNumber,
+                            actionsUrl = run.htmlUrl,
+                            progressPercent = progress,
+                            stages = updatedStages
+                        )
+                        localStore.upsertRecord(currentRecord)
+                    }
+                }
+            } catch (e: ApiException) {
+                if (e.isAuthError) {
+                    val failed = currentRecord.copy(
+                        status = OperationStatus.FAILED,
+                        errorMessage = "GitHub Token expired or invalid (401)",
+                        finishedAt = System.currentTimeMillis()
+                    )
+                    localStore.upsertRecord(failed)
+                    localStore.addNotification(
+                        AppNotification(
+                            id = "notif_${System.currentTimeMillis()}",
+                            category = NotificationCategory.TOKEN_EXPIRED,
+                            title = "GitHub Token Expired",
+                            message = e.message
+                        )
+                    )
+                    return Result.failure()
+                }
+            } catch (_: Exception) {
+                // Transient network error: keep polling
+            }
+            delay(5000L)
+        }
+        return Result.success()
+    }
+
+    private fun updateProjectStatus(localStore: LocalDataStore, record: com.novabuild.app.model.BuildRecord) {
+        val project = localStore.projects.value.firstOrNull { it.id == record.projectId } ?: return
+        localStore.upsertProject(
+            project.copy(
+                lastBuildStatus = record.status,
+                lastBuildAt = record.finishedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                lastApkUrl = record.apkDownloadUrl.ifBlank { project.lastApkUrl },
+                lastApkSizeBytes = record.apkSizeBytes.takeIf { it > 0 } ?: project.lastApkSizeBytes
+            )
+        )
+    }
+
+    private fun mapJobsToStages(
+        current: List<BuildStage>,
+        runStatus: String,
+        conclusion: String,
+        steps: List<com.novabuild.app.model.GitHubJobStep>
+    ): List<BuildStage> {
+        val anyStepRunning = steps.any { it.status == "in_progress" }
+        val completedStepNames = steps.filter { it.status == "completed" && it.conclusion == "success" }
+            .joinToString(" ") { it.name.lowercase() }
+        val runningStepName = steps.firstOrNull { it.status == "in_progress" }?.name.orEmpty().lowercase()
+
+        val envDone = completedStepNames.contains("java") || completedStepNames.contains("flutter") ||
+            completedStepNames.contains("android") || completedStepNames.contains("node")
+        val depsDone = completedStepNames.contains("dependenc") || completedStepNames.contains("pub get") ||
+            completedStepNames.contains("npm")
+        val buildDone = completedStepNames.contains("build") || completedStepNames.contains("assemble") ||
+            completedStepNames.contains("gradle")
+        val extractDone = completedStepNames.contains("collect") || completedStepNames.contains("prepare")
+        val artifactDone = completedStepNames.contains("artifact") || completedStepNames.contains("release")
+
+        return current.map { stage ->
+            when (stage.id) {
+                "verify", "prepare", "upload" -> stage.copy(status = StageStatus.COMPLETED)
+                "env" -> stage.copy(
+                    status = when {
+                        envDone -> StageStatus.COMPLETED
+                        runningStepName.contains("set up") || runningStepName.contains("checkout") || runStatus == "queued" -> StageStatus.RUNNING
+                        else -> if (anyStepRunning) StageStatus.COMPLETED else stage.status
+                    }
+                )
+                "deps" -> stage.copy(
+                    status = when {
+                        depsDone || buildDone -> StageStatus.COMPLETED
+                        runningStepName.contains("dependenc") || runningStepName.contains("pub get") || runningStepName.contains("npm") -> StageStatus.RUNNING
+                        envDone -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                )
+                "build" -> stage.copy(
+                    status = when {
+                        buildDone -> StageStatus.COMPLETED
+                        runningStepName.contains("build") || runningStepName.contains("gradle") -> StageStatus.RUNNING
+                        depsDone -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                )
+                "extract" -> stage.copy(
+                    status = when {
+                        extractDone || artifactDone -> StageStatus.COMPLETED
+                        runningStepName.contains("collect") || runningStepName.contains("prepare") -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                )
+                "upload_apk" -> stage.copy(
+                    status = when {
+                        artifactDone -> StageStatus.COMPLETED
+                        runningStepName.contains("artifact") || runningStepName.contains("release") -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                )
+                "ready" -> stage.copy(
+                    status = if (runStatus == "completed" && conclusion == "success") StageStatus.COMPLETED else StageStatus.PENDING
+                )
+                else -> stage
+            }
+        }
+    }
+}

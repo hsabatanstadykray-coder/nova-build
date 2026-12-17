@@ -1,0 +1,720 @@
+package com.novabuild.app.network
+
+import android.util.Base64
+import com.novabuild.app.model.GitHubArtifact
+import com.novabuild.app.model.GitHubBranch
+import com.novabuild.app.model.GitHubContentItem
+import com.novabuild.app.model.GitHubJob
+import com.novabuild.app.model.GitHubJobStep
+import com.novabuild.app.model.GitHubRelease
+import com.novabuild.app.model.GitHubReleaseAsset
+import com.novabuild.app.model.GitHubRepo
+import com.novabuild.app.model.GitHubUser
+import com.novabuild.app.model.GitHubWorkflowRun
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
+
+class GitHubApiClient {
+    companion object {
+        private const val BASE_URL = "https://api.github.com"
+        private const val UPLOADS_URL = "https://uploads.github.com"
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    }
+
+    private fun baseRequest(url: String, token: String): Request.Builder =
+        Request.Builder()
+            .url(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "NovaBuild-Android/1.0")
+            .apply {
+                if (token.isNotBlank()) {
+                    header("Authorization", "Bearer $token")
+                }
+            }
+
+    suspend fun verifyAndFetchUser(token: String): GitHubUser {
+        val trimmed = token.trim()
+        require(trimmed.isNotBlank()) { "Token cannot be empty" }
+        val tokenType = when {
+            trimmed.startsWith("github_pat_") -> "Fine-grained PAT"
+            trimmed.startsWith("ghp_") -> "Classic PAT"
+            else -> "Personal Access Token"
+        }
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/user", trimmed).get().build() }
+        ) { response, body ->
+            val obj = JSONObject(body)
+            val scopesHeader = response.header("X-OAuth-Scopes").orEmpty()
+            val scopes = scopesHeader.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            val isFineGrained = trimmed.startsWith("github_pat_") || scopes.isEmpty()
+            val hasRepo = isFineGrained || scopes.any { it == "repo" || it == "public_repo" }
+            val hasWorkflow = isFineGrained || scopes.any { it == "workflow" || it == "repo" }
+            GitHubUser(
+                login = obj.optString("login"),
+                name = obj.optString("name").ifBlank { obj.optString("login") },
+                avatarUrl = obj.optString("avatar_url"),
+                email = obj.optString("email").takeIf { it != "null" }.orEmpty(),
+                htmlUrl = obj.optString("html_url"),
+                tokenType = tokenType,
+                scopes = if (scopes.isNotEmpty()) scopes else listOf("fine-grained (check repo/actions)"),
+                hasRepoScope = hasRepo,
+                hasWorkflowScope = hasWorkflow
+            )
+        }
+    }
+
+    suspend fun listRepositories(token: String): List<GitHubRepo> =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = {
+                baseRequest("$BASE_URL/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator", token)
+                    .get()
+                    .build()
+            }
+        ) { _, body ->
+            val arr = JSONArray(body)
+            List(arr.length()) { i -> parseRepo(arr.getJSONObject(i)) }
+        }
+
+    suspend fun getRepository(token: String, owner: String, repo: String): GitHubRepo =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo", token).get().build() }
+        ) { _, body ->
+            parseRepo(JSONObject(body))
+        }
+
+    suspend fun createRepository(
+        token: String,
+        name: String,
+        description: String,
+        isPrivate: Boolean,
+        autoInit: Boolean = true
+    ): GitHubRepo {
+        val payload = JSONObject().apply {
+            put("name", name.trim())
+            put("description", description.trim())
+            put("private", isPrivate)
+            put("auto_init", autoInit)
+        }.toString()
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/user/repos", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, body ->
+            parseRepo(JSONObject(body))
+        }
+    }
+
+    suspend fun deleteRepository(token: String, owner: String, repo: String) {
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo", token).delete().build() }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun listBranches(token: String, owner: String, repo: String): List<GitHubBranch> =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/branches?per_page=100", token).get().build() }
+        ) { _, body ->
+            val arr = JSONArray(body)
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                GitHubBranch(
+                    name = obj.optString("name"),
+                    commitSha = obj.optJSONObject("commit")?.optString("sha").orEmpty(),
+                    protected = obj.optBoolean("protected", false)
+                )
+            }
+        }
+
+    suspend fun createBranch(token: String, owner: String, repo: String, newBranch: String, fromCommitSha: String) {
+        val payload = JSONObject().apply {
+            put("ref", "refs/heads/${newBranch.trim()}")
+            put("sha", fromCommitSha)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/refs", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun listContents(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String = "",
+        branch: String = ""
+    ): List<GitHubContentItem> {
+        val cleanPath = path.trimStart('/')
+        val encodedPath = cleanPath.split("/").filter { it.isNotEmpty() }.joinToString("/") { encodeSegment(it) }
+        val refQuery = if (branch.isNotBlank()) "?ref=${encodeSegment(branch)}" else ""
+        val url = if (encodedPath.isEmpty()) {
+            "$BASE_URL/repos/$owner/$repo/contents$refQuery"
+        } else {
+            "$BASE_URL/repos/$owner/$repo/contents/$encodedPath$refQuery"
+        }
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest(url, token).get().build() }
+        ) { _, body ->
+            val trimmed = body.trim()
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                List(arr.length()) { i -> parseContentItem(arr.getJSONObject(i)) }
+                    .sortedWith(compareBy({ it.type != "dir" }, { it.name.lowercase() }))
+            } else {
+                listOf(parseContentItem(JSONObject(trimmed)))
+            }
+        }
+    }
+
+    suspend fun readFileContent(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String = ""
+    ): Pair<String, String> {
+        val encodedPath = path.trimStart('/').split("/").joinToString("/") { encodeSegment(it) }
+        val refQuery = if (branch.isNotBlank()) "?ref=${encodeSegment(branch)}" else ""
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/contents/$encodedPath$refQuery", token).get().build() }
+        ) { _, body ->
+            val obj = JSONObject(body)
+            val sha = obj.optString("sha")
+            val contentB64 = obj.optString("content").replace("\n", "")
+            val text = if (contentB64.isNotBlank()) {
+                String(Base64.decode(contentB64, Base64.DEFAULT), Charsets.UTF_8)
+            } else ""
+            text to sha
+        }
+    }
+
+    suspend fun upsertFileContent(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        bytes: ByteArray,
+        message: String,
+        branch: String,
+        existingSha: String? = null
+    ) {
+        val cleanPath = path.trimStart('/')
+        val encodedPath = cleanPath.split("/").joinToString("/") { encodeSegment(it) }
+        val shaToUse = existingSha ?: tryGetFileSha(token, owner, repo, cleanPath, branch)
+        val payload = JSONObject().apply {
+            put("message", message)
+            put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            put("branch", branch)
+            if (!shaToUse.isNullOrBlank()) put("sha", shaToUse)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/contents/$encodedPath", token)
+                    .put(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun deleteFileContent(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        sha: String,
+        message: String,
+        branch: String
+    ) {
+        val encodedPath = path.trimStart('/').split("/").joinToString("/") { encodeSegment(it) }
+        val payload = JSONObject().apply {
+            put("message", message)
+            put("sha", sha)
+            put("branch", branch)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/contents/$encodedPath", token)
+                    .delete(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    private suspend fun tryGetFileSha(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        branch: String
+    ): String? = try {
+        val encodedPath = path.trimStart('/').split("/").joinToString("/") { encodeSegment(it) }
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/contents/$encodedPath?ref=${encodeSegment(branch)}", token)
+                    .get()
+                    .build()
+            }
+        ) { _, body ->
+            JSONObject(body).optString("sha").takeIf { it.isNotBlank() }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    suspend fun ensureBranchExists(token: String, owner: String, repo: String, branch: String): Pair<String, String> {
+        return try {
+            val headSha = getBranchHeadSha(token, owner, repo, branch)
+            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
+            headSha to treeSha
+        } catch (e: ApiException) {
+            if (e.statusCode == 404 || e.statusCode == 409) {
+                // Empty repo or missing branch: try reading default branch or initialize README
+                val branches = try {
+                    listBranches(token, owner, repo)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (branches.isNotEmpty()) {
+                    val baseSha = branches.first().commitSha
+                    createBranch(token, owner, repo, branch, baseSha)
+                    val treeSha = getCommitTreeSha(token, owner, repo, baseSha)
+                    baseSha to treeSha
+                } else {
+                    upsertFileContent(
+                        token = token,
+                        owner = owner,
+                        repo = repo,
+                        path = "README.md",
+                        bytes = "# $repo\n\nInitialized by Nova Build.\n".toByteArray(Charsets.UTF_8),
+                        message = "chore: initialize repository",
+                        branch = branch,
+                        existingSha = null
+                    )
+                    val headSha = getBranchHeadSha(token, owner, repo, branch)
+                    val treeSha = getCommitTreeSha(token, owner, repo, headSha)
+                    headSha to treeSha
+                }
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun getBranchHeadSha(token: String, owner: String, repo: String, branch: String): String =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/git/ref/heads/${encodeSegment(branch)}", token).get().build() }
+        ) { _, body ->
+            JSONObject(body).getJSONObject("object").getString("sha")
+        }
+
+    private suspend fun getCommitTreeSha(token: String, owner: String, repo: String, commitSha: String): String =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/git/commits/$commitSha", token).get().build() }
+        ) { _, body ->
+            JSONObject(body).getJSONObject("tree").getString("sha")
+        }
+
+    suspend fun createBlob(token: String, owner: String, repo: String, bytes: ByteArray): String {
+        val payload = JSONObject().apply {
+            put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            put("encoding", "base64")
+        }.toString()
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/blobs", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, body ->
+            JSONObject(body).getString("sha")
+        }
+    }
+
+    suspend fun createTree(
+        token: String,
+        owner: String,
+        repo: String,
+        baseTreeSha: String?,
+        entries: List<Triple<String, String, String>> // path, mode (100644/100755), blobSha
+    ): String {
+        val treeArr = JSONArray().apply {
+            entries.forEach { (path, mode, sha) ->
+                put(JSONObject().apply {
+                    put("path", path)
+                    put("mode", mode)
+                    put("type", "blob")
+                    put("sha", sha)
+                })
+            }
+        }
+        val payload = JSONObject().apply {
+            if (!baseTreeSha.isNullOrBlank()) put("base_tree", baseTreeSha)
+            put("tree", treeArr)
+        }.toString()
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/trees", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, body ->
+            JSONObject(body).getString("sha")
+        }
+    }
+
+    suspend fun createCommit(
+        token: String,
+        owner: String,
+        repo: String,
+        message: String,
+        treeSha: String,
+        parentSha: String
+    ): String {
+        val payload = JSONObject().apply {
+            put("message", message)
+            put("tree", treeSha)
+            put("parents", JSONArray(listOf(parentSha)))
+        }.toString()
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/commits", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, body ->
+            JSONObject(body).getString("sha")
+        }
+    }
+
+    suspend fun updateBranchRef(token: String, owner: String, repo: String, branch: String, commitSha: String) {
+        val payload = JSONObject().apply {
+            put("sha", commitSha)
+            put("force", false)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/refs/heads/${encodeSegment(branch)}", token)
+                    .patch(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun dispatchWorkflow(
+        token: String,
+        owner: String,
+        repo: String,
+        workflowFileName: String,
+        branch: String
+    ) {
+        val payload = JSONObject().apply {
+            put("ref", branch)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/actions/workflows/$workflowFileName/dispatches", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun listWorkflowRuns(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String? = null
+    ): List<GitHubWorkflowRun> {
+        val query = buildString {
+            append("?per_page=15")
+            if (!branch.isNullOrBlank()) append("&branch=${encodeSegment(branch)}")
+        }
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/actions/runs$query", token).get().build() }
+        ) { _, body ->
+            val arr = JSONObject(body).optJSONArray("workflow_runs") ?: JSONArray()
+            List(arr.length()) { i -> parseWorkflowRun(arr.getJSONObject(i)) }
+        }
+    }
+
+    suspend fun getWorkflowRun(token: String, owner: String, repo: String, runId: Long): GitHubWorkflowRun =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/actions/runs/$runId", token).get().build() }
+        ) { _, body ->
+            parseWorkflowRun(JSONObject(body))
+        }
+
+    suspend fun listRunJobs(token: String, owner: String, repo: String, runId: Long): List<GitHubJob> =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/actions/runs/$runId/jobs", token).get().build() }
+        ) { _, body ->
+            val arr = JSONObject(body).optJSONArray("jobs") ?: JSONArray()
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                val stepsArr = obj.optJSONArray("steps") ?: JSONArray()
+                val steps = List(stepsArr.length()) { j ->
+                    val s = stepsArr.getJSONObject(j)
+                    GitHubJobStep(
+                        name = s.optString("name"),
+                        status = s.optString("status"),
+                        conclusion = s.optString("conclusion").takeIf { it != "null" }.orEmpty(),
+                        number = s.optInt("number")
+                    )
+                }
+                GitHubJob(
+                    id = obj.optLong("id"),
+                    name = obj.optString("name"),
+                    status = obj.optString("status"),
+                    conclusion = obj.optString("conclusion").takeIf { it != "null" }.orEmpty(),
+                    steps = steps
+                )
+            }
+        }
+
+    suspend fun getJobLogsTail(token: String, owner: String, repo: String, jobId: Long, maxChars: Int = 8000): String =
+        withContext(Dispatchers.IO) {
+            try {
+                HttpClientProvider.client.newCall(
+                    baseRequest("$BASE_URL/repos/$owner/$repo/actions/jobs/$jobId/logs", token).get().build()
+                ).execute().use { response ->
+                    if (!response.isSuccessful) return@use ""
+                    val text = response.body?.string().orEmpty()
+                    if (text.length > maxChars) text.takeLast(maxChars) else text
+                }
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+    suspend fun listRunArtifacts(token: String, owner: String, repo: String, runId: Long): List<GitHubArtifact> =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/actions/runs/$runId/artifacts", token).get().build() }
+        ) { _, body ->
+            val arr = JSONObject(body).optJSONArray("artifacts") ?: JSONArray()
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                GitHubArtifact(
+                    id = obj.optLong("id"),
+                    name = obj.optString("name"),
+                    sizeInBytes = obj.optLong("size_in_bytes"),
+                    archiveDownloadUrl = obj.optString("archive_download_url"),
+                    expired = obj.optBoolean("expired", false),
+                    createdAt = obj.optString("created_at")
+                )
+            }
+        }
+
+    suspend fun listReleases(token: String, owner: String, repo: String): List<GitHubRelease> =
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = true,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/releases?per_page=30", token).get().build() }
+        ) { _, body ->
+            val arr = JSONArray(body)
+            List(arr.length()) { i -> parseRelease(arr.getJSONObject(i)) }
+        }
+
+    suspend fun createRelease(
+        token: String,
+        owner: String,
+        repo: String,
+        tagName: String,
+        name: String,
+        bodyText: String,
+        prerelease: Boolean = false
+    ): GitHubRelease {
+        val payload = JSONObject().apply {
+            put("tag_name", tagName.trim())
+            put("name", name.trim())
+            put("body", bodyText)
+            put("draft", false)
+            put("prerelease", prerelease)
+        }.toString()
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/releases", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, body ->
+            parseRelease(JSONObject(body))
+        }
+    }
+
+    suspend fun deleteRelease(token: String, owner: String, repo: String, releaseId: Long) {
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/releases/$releaseId", token).delete().build() }
+        ) { _, _ -> Unit }
+    }
+
+    suspend fun uploadReleaseAsset(
+        token: String,
+        owner: String,
+        repo: String,
+        releaseId: Long,
+        fileName: String,
+        bytes: ByteArray
+    ): GitHubReleaseAsset {
+        val encodedName = encodeSegment(fileName)
+        return HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                Request.Builder()
+                    .url("$UPLOADS_URL/repos/$owner/$repo/releases/$releaseId/assets?name=$encodedName")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", "NovaBuild-Android/1.0")
+                    .post(bytes.toRequestBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            }
+        ) { _, body ->
+            val obj = JSONObject(body)
+            GitHubReleaseAsset(
+                id = obj.optLong("id"),
+                name = obj.optString("name"),
+                size = obj.optLong("size"),
+                browserDownloadUrl = obj.optString("browser_download_url"),
+                apiUrl = obj.optString("url"),
+                contentType = obj.optString("content_type")
+            )
+        }
+    }
+
+    suspend fun downloadFile(
+        url: String,
+        token: String?,
+        destFile: File,
+        isGitHubApiAsset: Boolean = false,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ) = withContext(Dispatchers.IO) {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", "NovaBuild-Android/1.0")
+        if (!token.isNullOrBlank() && url.startsWith("https://api.github.com")) {
+            builder.header("Authorization", "Bearer $token")
+            builder.header("Accept", if (isGitHubApiAsset) "application/octet-stream" else "application/vnd.github+json")
+        }
+        HttpClientProvider.client.newCall(builder.get().build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw ApiException(response.code, "Download failed (HTTP ${response.code})")
+            }
+            val body = response.body ?: throw ApiException(500, "Empty response body")
+            val total = body.contentLength()
+            destFile.parentFile?.mkdirs()
+            body.byteStream().use { input ->
+                FileOutputStream(destFile).use { out ->
+                    val buffer = ByteArray(16 * 1024)
+                    var readTotal = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        out.write(buffer, 0, read)
+                        readTotal += read
+                        onProgress(readTotal, total)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseRepo(obj: JSONObject): GitHubRepo = GitHubRepo(
+        id = obj.optLong("id"),
+        name = obj.optString("name"),
+        fullName = obj.optString("full_name"),
+        ownerLogin = obj.optJSONObject("owner")?.optString("login").orEmpty(),
+        description = obj.optString("description").takeIf { it != "null" }.orEmpty(),
+        isPrivate = obj.optBoolean("private", false),
+        defaultBranch = obj.optString("default_branch", "main"),
+        updatedAt = obj.optString("updated_at"),
+        htmlUrl = obj.optString("html_url"),
+        language = obj.optString("language").takeIf { it != "null" }.orEmpty(),
+        sizeKb = obj.optLong("size")
+    )
+
+    private fun parseContentItem(obj: JSONObject): GitHubContentItem = GitHubContentItem(
+        name = obj.optString("name"),
+        path = obj.optString("path"),
+        type = obj.optString("type"),
+        size = obj.optLong("size"),
+        sha = obj.optString("sha"),
+        downloadUrl = obj.optString("download_url").takeIf { it != "null" }.orEmpty()
+    )
+
+    private fun parseWorkflowRun(obj: JSONObject): GitHubWorkflowRun = GitHubWorkflowRun(
+        id = obj.optLong("id"),
+        runNumber = obj.optInt("run_number"),
+        name = obj.optString("name"),
+        status = obj.optString("status"),
+        conclusion = obj.optString("conclusion").takeIf { it != "null" }.orEmpty(),
+        htmlUrl = obj.optString("html_url"),
+        createdAt = obj.optString("created_at"),
+        updatedAt = obj.optString("updated_at"),
+        headBranch = obj.optString("head_branch")
+    )
+
+    private fun parseRelease(obj: JSONObject): GitHubRelease {
+        val assetsArr = obj.optJSONArray("assets") ?: JSONArray()
+        val assets = List(assetsArr.length()) { i ->
+            val a = assetsArr.getJSONObject(i)
+            GitHubReleaseAsset(
+                id = a.optLong("id"),
+                name = a.optString("name"),
+                size = a.optLong("size"),
+                browserDownloadUrl = a.optString("browser_download_url"),
+                apiUrl = a.optString("url"),
+                contentType = a.optString("content_type")
+            )
+        }
+        return GitHubRelease(
+            id = obj.optLong("id"),
+            tagName = obj.optString("tag_name"),
+            name = obj.optString("name").ifBlank { obj.optString("tag_name") },
+            body = obj.optString("body").takeIf { it != "null" }.orEmpty(),
+            draft = obj.optBoolean("draft", false),
+            prerelease = obj.optBoolean("prerelease", false),
+            createdAt = obj.optString("created_at"),
+            htmlUrl = obj.optString("html_url"),
+            assets = assets
+        )
+    }
+
+    private fun encodeSegment(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+}

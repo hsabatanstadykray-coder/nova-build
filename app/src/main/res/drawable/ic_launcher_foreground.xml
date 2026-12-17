@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer golden hexagon frame inside safe zone -->
+    <path
+        android:pathData="M54,23 L81,38.5 L81,69.5 L54,85 L27,69.5 L27,38.5 Z"
+        android:strokeWidth="2.2"
+        android:strokeColor="#FBBF24"
+        android:fillColor="#00000000" />
+    <!-- Rocket body tilted slightly up-right -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="35">
+        <!-- Rocket flame -->
+        <path
+            android:pathData="M50,68 L54,80 L58,68 Z"
+            android:fillColor="#F97316" />
+        <!-- Left fin -->
+        <path
+            android:pathData="M45,56 L38,66 L46,64 Z"
+            android:fillColor="#D97706" />
+        <!-- Right fin -->
+        <path
+            android:pathData="M63,56 L70,66 L62,64 Z"
+            android:fillColor="#D97706" />
+        <!-- Rocket fuselage -->
+        <path
+            android:pathData="M54,29 C61,37 63,49 61,65 L47,65 C45,49 47,37 54,29 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="47"
+                    android:startY="29"
+                    android:endX="61"
+                    android:endY="65"
+                    android:startColor="#FEF08A"
+                    android:centerColor="#FBBF24"
+                    android:endColor="#D97706" />
+            </aapt:attr>
+        </path>
+        <!-- Cockpit window -->
+        <path
+            android:pathData="M54,43 A4.5,4.5 0 1,1 53.99,43 Z"
+            android:fillColor="#0A1022"
+            android:strokeColor="#FEF08A"
+            android:strokeWidth="1.4" />
+    </group>
+</vector>
