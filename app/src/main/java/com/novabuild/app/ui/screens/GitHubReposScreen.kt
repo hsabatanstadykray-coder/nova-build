@@ -262,20 +262,6 @@ fun GitHubReposScreen(
             }
         }
     }
-}
-
-@Composable
-fun BoxCenteredMessage(message: String, actionLabel: String, onAction: () -> Unit) {
-    val palette = LocalNovaPalette.current
-    Column(
-        modifier = Modifier.fillMaxSize().padding(28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(message, color = palette.textSecondary, fontSize = 14.sp)
-        Spacer(Modifier.height(16.dp))
-        NeonButton(text = actionLabel, onClick = onAction)
-    }
 
     val toDelete = deleteCandidate
     if (toDelete != null) {
@@ -310,4 +296,20 @@ fun BoxCenteredMessage(message: String, actionLabel: String, onAction: () -> Uni
             }
         }
     }
+
+}
+
+@Composable
+fun BoxCenteredMessage(message: String, actionLabel: String, onAction: () -> Unit) {
+    val palette = LocalNovaPalette.current
+    Column(
+        modifier = Modifier.fillMaxSize().padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(message, color = palette.textSecondary, fontSize = 14.sp)
+        Spacer(Modifier.height(16.dp))
+        NeonButton(text = actionLabel, onClick = onAction)
+    }
+
 }
