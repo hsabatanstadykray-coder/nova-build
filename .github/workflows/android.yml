@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.2.apk
-          cp dist/NovaBuild-1.0.2.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.2.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.3.apk
+          cp dist/NovaBuild-1.0.3.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.3.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.2.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.2.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.3.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.3.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,16 +80,16 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: Nova Build v1.0.2
+          tag_name: v1.0.3
+          name: Nova Build v1.0.3
           make_latest: true
           body: |
-            ## Nova Build v1.0.2
-            - إنشاء مستودع جديد باسم فريد تلقائياً لكل عملية رفع مشروع (بدون تعارض مع المستودعات السابقة).
-            - عرض رسالة الخطأ الحقيقية من GitHub مع توضيح الصلاحيات المطلوبة عند فشل إنشاء المستودع.
-            - إصلاح Workflow البناء: استخدام Android SDK المثبت مسبقاً على خادم GitHub بدلاً من خطوة setup-android التي كانت تفشل.
-            - تحسين Workflows الخاصة بـ Android Native وReact Native وCapacitor وإضافة توقيع إصدار ثابت للتطبيق.
+            ## Nova Build v1.0.3
+            - إصلاح خطأ في خطوة إعداد Android SDK داخل Workflow (إزالة رمز زائد كان يمنع قبول التراخيص).
+            - إضافة تشخيصات Gradle (Java/Gradle version) وstacktrace لإظهار سبب الفشل الحقيقي.
+            - تحسين عرض سجل الفشل داخل التطبيق لإظهار قسم "What went wrong" من Gradle بدلاً من نهاية السجل فقط.
+            - إعادة المحاولة تلقائياً عند فشل تنزيل توزيعة Gradle مؤقتاً.
           files: |
-            dist/NovaBuild-1.0.2.apk
+            dist/NovaBuild-1.0.3.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

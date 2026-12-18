@@ -555,7 +555,7 @@ class GitHubApiClient {
             }
         }
 
-    suspend fun getJobLogsTail(token: String, owner: String, repo: String, jobId: Long, maxChars: Int = 8000): String =
+    suspend fun getJobLogsTail(token: String, owner: String, repo: String, jobId: Long, maxChars: Int = 14000): String =
         withContext(Dispatchers.IO) {
             try {
                 HttpClientProvider.client.newCall(
@@ -563,12 +563,44 @@ class GitHubApiClient {
                 ).execute().use { response ->
                     if (!response.isSuccessful) return@use ""
                     val text = response.body?.string().orEmpty()
-                    if (text.length > maxChars) text.takeLast(maxChars) else text
+                    extractFailureExcerpt(text, maxChars)
                 }
             } catch (_: Exception) {
                 ""
             }
         }
+
+    private fun extractFailureExcerpt(rawLog: String, maxChars: Int): String {
+        if (rawLog.isBlank()) return ""
+        val cleanedLines = rawLog.lines().map { line ->
+            line.replace(Regex("^\\d{4}-\\d{2}-\\d{2}T[0-9:.]+Z\\s?"), "")
+        }
+        val markers = listOf(
+            "What went wrong",
+            "FAILURE: Build failed",
+            "Execution failed for task",
+            "Could not resolve all",
+            "SDK location not found",
+            "Unsupported class file major version",
+            "error:",
+            "##[error]"
+        )
+        var markerIndex = -1
+        for (marker in markers) {
+            val found = cleanedLines.indexOfLast { it.contains(marker, ignoreCase = true) }
+            if (found >= 0) {
+                markerIndex = found
+                break
+            }
+        }
+        val excerpt = if (markerIndex >= 0) {
+            val start = (markerIndex - 6).coerceAtLeast(0)
+            cleanedLines.subList(start, minOf(cleanedLines.size, start + 260)).joinToString("\n")
+        } else {
+            cleanedLines.takeLast(180).joinToString("\n")
+        }
+        return if (excerpt.length > maxChars) excerpt.take(maxChars) else excerpt
+    }
 
     suspend fun listRunArtifacts(token: String, owner: String, repo: String, runId: Long): List<GitHubArtifact> =
         HttpClientProvider.executeWithRetry(
