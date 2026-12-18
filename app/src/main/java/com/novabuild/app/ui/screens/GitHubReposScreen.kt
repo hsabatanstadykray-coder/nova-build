@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
@@ -58,12 +59,14 @@ fun GitHubReposScreen(
     onCreateRepo: (String, String, Boolean) -> Unit,
     onSelectRepo: (GitHubRepo) -> Unit,
     onOpenReleases: (GitHubRepo) -> Unit,
-    onOpenConnectGitHub: () -> Unit
+    onOpenConnectGitHub: () -> Unit,
+    onDeleteRepo: (GitHubRepo) -> Unit = {}
 ) {
     val palette = LocalNovaPalette.current
     val strings = LocalStrings.current
     var query by remember { mutableStateOf("") }
     var showCreateDialog by remember { mutableStateOf(false) }
+    var deleteCandidate by remember { mutableStateOf<GitHubRepo?>(null) }
 
     LaunchedEffect(isConnected) {
         if (isConnected && repos.isEmpty()) onRefresh()
@@ -168,6 +171,18 @@ fun GitHubReposScreen(
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
+                                        Spacer(Modifier.width(2.dp))
+                                        IconButton(
+                                            onClick = { deleteCandidate = repo },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = strings.delete,
+                                                tint = palette.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                     }
                                     if (repo.description.isNotBlank()) {
                                         Spacer(Modifier.height(4.dp))
@@ -260,5 +275,39 @@ fun BoxCenteredMessage(message: String, actionLabel: String, onAction: () -> Uni
         Text(message, color = palette.textSecondary, fontSize = 14.sp)
         Spacer(Modifier.height(16.dp))
         NeonButton(text = actionLabel, onClick = onAction)
+    }
+
+    val toDelete = deleteCandidate
+    if (toDelete != null) {
+        Dialog(onDismissRequest = { deleteCandidate = null }) {
+            GlowCard(modifier = Modifier.fillMaxWidth(), borderColor = palette.error, cornerRadius = 22.dp) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("حذف المستودع من GitHub", color = palette.error, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text(
+                        "سيتم حذف المستودع ${toDelete.fullName} نهائياً من GitHub مع جميع ملفاته وفروعه وإصداراته وسجل Actions، وحذف المشاريع المرتبطة به من التطبيق. لا يمكن التراجع عن هذه العملية.",
+                        color = palette.textPrimary,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        "يتطلب ذلك صلاحية delete_repo في Classic Token أو Administration (Read and write) في Fine-grained Token.",
+                        color = palette.textSecondary,
+                        fontSize = 11.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlineNeonButton(strings.cancel, onClick = { deleteCandidate = null }, modifier = Modifier.weight(1f))
+                        NeonButton(
+                            text = strings.delete,
+                            accentOverride = palette.error,
+                            onClick = {
+                                val repo = toDelete
+                                deleteCandidate = null
+                                onDeleteRepo(repo)
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
     }
 }

@@ -175,6 +175,15 @@ class GitHubApiClient {
         ) { _, _ -> Unit }
     }
 
+    suspend fun deleteWorkflowRun(token: String, owner: String, repo: String, runId: Long) {
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/actions/runs/$runId", token).delete().build()
+            }
+        ) { _, _ -> Unit }
+    }
+
     suspend fun listBranches(token: String, owner: String, repo: String): List<GitHubBranch> =
         HttpClientProvider.executeWithRetry(
             isIdempotent = true,
@@ -663,6 +672,43 @@ class GitHubApiClient {
             isIdempotent = false,
             requestBuilder = { baseRequest("$BASE_URL/repos/$owner/$repo/releases/$releaseId", token).delete().build() }
         ) { _, _ -> Unit }
+    }
+
+    suspend fun deleteReleaseByTag(token: String, owner: String, repo: String, tagName: String): Boolean {
+        val tag = tagName.trim()
+        if (tag.isBlank()) return false
+        var deletedRelease = false
+        try {
+            val release = HttpClientProvider.executeWithRetry(
+                isIdempotent = true,
+                requestBuilder = {
+                    baseRequest("$BASE_URL/repos/$owner/$repo/releases/tags/${encodeSegment(tag)}", token).get().build()
+                }
+            ) { _, body -> JSONObject(body) }
+            val releaseId = release.optLong("id")
+            if (releaseId > 0L) {
+                try {
+                    deleteRelease(token, owner, repo, releaseId)
+                } catch (e: ApiException) {
+                    if (e.statusCode != 404) throw e
+                }
+                deletedRelease = true
+            }
+        } catch (e: ApiException) {
+            if (e.statusCode != 404) throw e
+        }
+        // Delete the git tag as well (ignore if already gone)
+        try {
+            HttpClientProvider.executeWithRetry(
+                isIdempotent = false,
+                requestBuilder = {
+                    baseRequest("$BASE_URL/repos/$owner/$repo/git/refs/tags/${encodeSegment(tag)}", token).delete().build()
+                }
+            ) { _, _ -> Unit }
+        } catch (e: ApiException) {
+            if (e.statusCode != 404 && e.statusCode != 422) throw e
+        }
+        return deletedRelease
     }
 
     suspend fun uploadReleaseAsset(

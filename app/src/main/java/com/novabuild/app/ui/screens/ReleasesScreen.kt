@@ -66,7 +66,7 @@ fun ReleasesScreen(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onCreateRelease: (tag: String, title: String, notes: String, apkUri: Uri?) -> Unit,
-    onDeleteRelease: (releaseId: Long) -> Unit,
+    onDeleteRelease: (GitHubRelease) -> Unit,
     onDownloadAsset: (BuildRecord) -> Unit,
     onRequestConfirm: (NovaDialogState) -> Unit
 ) {
@@ -123,10 +123,12 @@ fun ReleasesScreen(
                                         onRequestConfirm(
                                             NovaDialogState(
                                                 title = strings.delete,
-                                                message = "Delete release ${rel.tagName}?",
+                                                message = "حذف الإصدار ${rel.tagName} والوسم (Tag) من GitHub نهائياً؟",
                                                 kind = DialogKind.WARNING,
                                                 isDestructive = true,
-                                                onConfirm = { onDeleteRelease(rel.id) }
+                                                confirmLabel = strings.delete,
+                                                cancelLabel = strings.cancel,
+                                                onConfirm = { onDeleteRelease(rel) }
                                             )
                                         )
                                     }) {

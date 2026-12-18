@@ -297,19 +297,154 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun deleteBuildRecord(recordId: String) {
-        WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_$recordId")
-        localStore.deleteRecord(recordId)
-        if (_activeRecordId.value == recordId) _activeRecordId.value = null
+    fun deleteBuildRecord(record: BuildRecord, deleteRemoteRun: Boolean, deleteReleaseAsset: Boolean) {
+        viewModelScope.launch {
+            val errors = mutableListOf<String>()
+            var deletedRun = false
+            var deletedRelease = false
+            if (deleteRemoteRun || deleteReleaseAsset) {
+                val token = prefs.getGitHubToken()
+                if (token.isBlank()) {
+                    showDialog(NovaDialogState("GitHub Required", "اربط حساب GitHub أولاً لحذف العمليات من GitHub.", DialogKind.WARNING))
+                    return@launch
+                }
+                val parts = record.repoFullName.split("/")
+                if (parts.size != 2) {
+                    showDialog(NovaDialogState("Delete Failed", "المستودع المرتبط بهذه العملية غير معروف.", DialogKind.ERROR))
+                    return@launch
+                }
+                val owner = parts[0]
+                val repoName = parts[1]
+                if (deleteRemoteRun && record.runId > 0L) {
+                    try {
+                        gitHubApi.deleteWorkflowRun(token, owner, repoName, record.runId)
+                        deletedRun = true
+                    } catch (e: ApiException) {
+                        if (e.statusCode != 404) errors.add("Workflow Run: ${e.message}")
+                    } catch (e: Exception) {
+                        errors.add("Workflow Run: ${e.message ?: "Error"}")
+                    }
+                }
+                if (deleteReleaseAsset) {
+                    val tag = releaseTagOf(record)
+                    if (tag.isNotBlank()) {
+                        try {
+                            gitHubApi.deleteReleaseByTag(token, owner, repoName, tag)
+                            deletedRelease = true
+                        } catch (e: ApiException) {
+                            if (e.statusCode != 404) errors.add("Release: ${e.message}")
+                        } catch (e: Exception) {
+                            errors.add("Release: ${e.message ?: "Error"}")
+                        }
+                    }
+                }
+            }
+            if (errors.isNotEmpty()) {
+                showDialog(
+                    NovaDialogState(
+                        title = "تعذر الحذف من GitHub",
+                        message = errors.joinToString("\n") + "\n\n" + deletePermissionHintText(),
+                        kind = DialogKind.ERROR
+                    )
+                )
+                return@launch
+            }
+            WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${record.id}")
+            localStore.deleteRecord(record.id)
+            if (_activeRecordId.value == record.id) _activeRecordId.value = null
+            if (deleteRemoteRun || deleteReleaseAsset) {
+                val details = buildString {
+                    append("تم حذف العملية من السجل المحلي.")
+                    if (deletedRun) append("\n- تم حذف Workflow Run من GitHub.")
+                    if (deleteRemoteRun && record.runId <= 0L) append("\n- لا يوجد Workflow Run مرتبط بهذه العملية.")
+                    if (deletedRelease) append("\n- تم حذف GitHub Release والوسم (Tag).")
+                }
+                showDialog(NovaDialogState("تم الحذف", details, DialogKind.SUCCESS))
+            }
+        }
     }
 
     fun clearBuildHistory() {
-        localStore.records.value.forEach { rec ->
-            WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${rec.id}")
-        }
-        localStore.clearRecords()
-        _activeRecordId.value = null
+        clearBuildHistory(deleteRemoteRuns = false, deleteReleaseAssets = false)
     }
+
+    fun clearBuildHistory(deleteRemoteRuns: Boolean, deleteReleaseAssets: Boolean) {
+        viewModelScope.launch {
+            val snapshot = localStore.records.value
+            val errors = mutableListOf<String>()
+            var deletedRuns = 0
+            var deletedReleases = 0
+            if (deleteRemoteRuns || deleteReleaseAssets) {
+                val token = prefs.getGitHubToken()
+                if (token.isBlank()) {
+                    showDialog(NovaDialogState("GitHub Required", "اربط حساب GitHub أولاً لحذف العمليات من GitHub.", DialogKind.WARNING))
+                    return@launch
+                }
+                for (rec in snapshot) {
+                    val parts = rec.repoFullName.split("/")
+                    if (parts.size != 2) continue
+                    val owner = parts[0]
+                    val repoName = parts[1]
+                    if (deleteRemoteRuns && rec.runId > 0L) {
+                        try {
+                            gitHubApi.deleteWorkflowRun(token, owner, repoName, rec.runId)
+                            deletedRuns++
+                        } catch (e: ApiException) {
+                            if (e.statusCode != 404) errors.add("${rec.projectName} (#${rec.runNumber}): ${e.message}")
+                        } catch (e: Exception) {
+                            errors.add("${rec.projectName} (#${rec.runNumber}): ${e.message ?: "Error"}")
+                        }
+                    }
+                    if (deleteReleaseAssets) {
+                        val tag = releaseTagOf(rec)
+                        if (tag.isNotBlank()) {
+                            try {
+                                if (gitHubApi.deleteReleaseByTag(token, owner, repoName, tag)) deletedReleases++
+                            } catch (e: ApiException) {
+                                if (e.statusCode != 404) errors.add("${rec.projectName} ($tag): ${e.message}")
+                            } catch (e: Exception) {
+                                errors.add("${rec.projectName} ($tag): ${e.message ?: "Error"}")
+                            }
+                        }
+                    }
+                }
+            }
+            snapshot.forEach { rec ->
+                WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${rec.id}")
+            }
+            localStore.clearRecords()
+            _activeRecordId.value = null
+            if (errors.isNotEmpty()) {
+                showDialog(
+                    NovaDialogState(
+                        title = "تم حذف السجل المحلي مع أخطاء في GitHub",
+                        message = "تم حذف السجل المحلي بالكامل.\nتم حذف $deletedRuns عملية بناء و$deletedReleases إصدار من GitHub.\n\nأخطاء:\n" +
+                            errors.take(8).joinToString("\n") +
+                            (if (errors.size > 8) "\n... و${errors.size - 8} أخطاء أخرى" else "") +
+                            "\n\n" + deletePermissionHintText(),
+                        kind = DialogKind.WARNING
+                    )
+                )
+            } else if (deleteRemoteRuns || deleteReleaseAssets) {
+                showDialog(
+                    NovaDialogState(
+                        title = "تم الحذف",
+                        message = "تم حذف ${snapshot.size} عملية من السجل المحلي.\nتم حذف $deletedRuns عملية بناء و$deletedReleases إصدار APK من GitHub.",
+                        kind = DialogKind.SUCCESS
+                    )
+                )
+            }
+        }
+    }
+
+    private fun releaseTagOf(record: BuildRecord): String {
+        if (record.apkVersion.isNotBlank()) return record.apkVersion.trim()
+        val match = Regex("/tag/([^/?#]+)").find(record.releaseUrl)
+        return match?.groupValues?.getOrNull(1).orEmpty()
+    }
+
+    private fun deletePermissionHintText(): String =
+        "ملاحظة الصلاحيات: لحذف المستودعات أو العمليات تحتاج Classic Token بصلاحية delete_repo وrepo، أو Fine-grained Token بصلاحية Administration (Read and write) وActions (Read and write) وContents (Read and write)."
 
     // --- GitHub Auth & Repos ---
     fun verifyGitHubToken(token: String, saveOnSuccess: Boolean) {
@@ -620,16 +755,66 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteRelease(owner: String, repo: String, releaseId: Long) {
+    fun deleteRelease(owner: String, repo: String, releaseId: Long, tagName: String = "") {
         viewModelScope.launch {
             val token = prefs.getGitHubToken()
             if (token.isBlank()) return@launch
             _gitHubLoading.value = true
             try {
-                gitHubApi.deleteRelease(token, owner, repo, releaseId)
+                if (tagName.isNotBlank()) {
+                    gitHubApi.deleteReleaseByTag(token, owner, repo, tagName)
+                } else {
+                    gitHubApi.deleteRelease(token, owner, repo, releaseId)
+                }
                 _repoReleases.value = gitHubApi.listReleases(token, owner, repo)
+                showDialog(NovaDialogState("Release Deleted", "تم حذف الإصدار والوسم من GitHub.", DialogKind.SUCCESS))
             } catch (e: Exception) {
-                showDialog(NovaDialogState("Delete Release Failed", e.message ?: "Error", DialogKind.ERROR))
+                showDialog(NovaDialogState("Delete Release Failed", (e.message ?: "Error") + "\n\n" + deletePermissionHintText(), DialogKind.ERROR))
+            } finally {
+                _gitHubLoading.value = false
+            }
+        }
+    }
+
+    fun deleteGitHubRepository(repo: GitHubRepo) {
+        viewModelScope.launch {
+            val token = prefs.getGitHubToken()
+            if (token.isBlank()) {
+                showDialog(NovaDialogState("GitHub Required", "اربط حساب GitHub أولاً.", DialogKind.WARNING))
+                return@launch
+            }
+            _gitHubLoading.value = true
+            try {
+                gitHubApi.deleteRepository(token, repo.ownerLogin, repo.name)
+                _repos.value = _repos.value.filterNot {
+                    it.ownerLogin.equals(repo.ownerLogin, true) && it.name.equals(repo.name, true)
+                }
+                if (_selectedRepo.value?.fullName.equals(repo.fullName, true)) _selectedRepo.value = null
+                val removedProjects = localStore.projects.value.filter {
+                    it.repoOwner.equals(repo.ownerLogin, true) && it.repoName.equals(repo.name, true)
+                }
+                removedProjects.forEach { proj ->
+                    localStore.records.value.filter { it.projectId == proj.id }.forEach { rec ->
+                        WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${rec.id}")
+                    }
+                    localStore.deleteProject(proj.id)
+                }
+                showDialog(
+                    NovaDialogState(
+                        title = "تم حذف المستودع",
+                        message = "تم حذف ${repo.fullName} من GitHub نهائياً." +
+                            if (removedProjects.isNotEmpty()) "\nوتم حذف ${removedProjects.size} مشروع مرتبط من قائمة التطبيق." else "",
+                        kind = DialogKind.SUCCESS
+                    )
+                )
+            } catch (e: Exception) {
+                showDialog(
+                    NovaDialogState(
+                        title = "تعذر حذف المستودع",
+                        message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText(),
+                        kind = DialogKind.ERROR
+                    )
+                )
             } finally {
                 _gitHubLoading.value = false
             }
@@ -1006,16 +1191,43 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteProject(project: ProjectItem, alsoDeleteRemoteRepo: Boolean) {
         viewModelScope.launch {
-            localStore.deleteProject(project.id)
-            if (alsoDeleteRemoteRepo && project.repoOwner.isNotBlank() && project.repoName.isNotBlank()) {
+            val hasRepo = project.repoOwner.isNotBlank() && project.repoName.isNotBlank()
+            if (alsoDeleteRemoteRepo && hasRepo) {
                 val token = prefs.getGitHubToken()
-                if (token.isNotBlank()) {
-                    try {
-                        gitHubApi.deleteRepository(token, project.repoOwner, project.repoName)
-                    } catch (e: Exception) {
-                        showDialog(NovaDialogState("Remote Delete Failed", e.message ?: "Error", DialogKind.ERROR))
-                    }
+                if (token.isBlank()) {
+                    showDialog(NovaDialogState("GitHub Required", "اربط حساب GitHub أولاً لحذف المستودع من GitHub.", DialogKind.WARNING))
+                    return@launch
                 }
+                try {
+                    gitHubApi.deleteRepository(token, project.repoOwner, project.repoName)
+                    _repos.value = _repos.value.filterNot {
+                        it.ownerLogin.equals(project.repoOwner, true) && it.name.equals(project.repoName, true)
+                    }
+                    if (_selectedRepo.value?.fullName.equals(project.fullRepoName, true)) _selectedRepo.value = null
+                } catch (e: Exception) {
+                    showDialog(
+                        NovaDialogState(
+                            title = "تعذر حذف المستودع من GitHub",
+                            message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText() +
+                                "\n\nلم يتم حذف بطاقة المشروع من التطبيق. يمكنك إعادة المحاولة أو حذف البطاقة فقط بدون المستودع.",
+                            kind = DialogKind.ERROR
+                        )
+                    )
+                    return@launch
+                }
+            }
+            localStore.records.value.filter { it.projectId == project.id }.forEach { rec ->
+                WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${rec.id}")
+            }
+            localStore.deleteProject(project.id)
+            if (alsoDeleteRemoteRepo && hasRepo) {
+                showDialog(
+                    NovaDialogState(
+                        title = "تم الحذف",
+                        message = "تم حذف بطاقة المشروع من التطبيق وحذف المستودع ${project.fullRepoName} من GitHub نهائياً.",
+                        kind = DialogKind.SUCCESS
+                    )
+                )
             }
         }
     }

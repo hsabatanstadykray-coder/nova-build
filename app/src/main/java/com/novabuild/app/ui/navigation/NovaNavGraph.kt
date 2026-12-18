@@ -416,7 +416,8 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                             viewModel.selectGitHubRepo(repo)
                             navController.navigate(Routes.RELEASES)
                         },
-                        onOpenConnectGitHub = { navController.navigate(Routes.GITHUB_CONNECT) }
+                        onOpenConnectGitHub = { navController.navigate(Routes.GITHUB_CONNECT) },
+                        onDeleteRepo = { repo -> viewModel.deleteGitHubRepository(repo) }
                     )
                 }
 
@@ -452,7 +453,7 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                             onCreateRelease = { tag, title, notes, apkUri ->
                                 viewModel.createRelease(repo.ownerLogin, repo.name, tag, title, notes, apkUri)
                             },
-                            onDeleteRelease = { relId -> viewModel.deleteRelease(repo.ownerLogin, repo.name, relId) },
+                            onDeleteRelease = { rel -> viewModel.deleteRelease(repo.ownerLogin, repo.name, rel.id, rel.tagName) },
                             onDownloadAsset = { rec -> viewModel.downloadBuildApk(rec) },
                             onRequestConfirm = { viewModel.showDialog(it) }
                         )
@@ -493,21 +494,11 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                         onBack = { navController.popBackStack() },
                         onOpenRecord = { openRecordScreen(it) },
                         onDownloadApk = { viewModel.downloadBuildApk(it) },
-                        onDeleteRecord = { viewModel.deleteBuildRecord(it) },
-                        onClearHistory = {
-                            if (records.isNotEmpty()) {
-                                viewModel.showDialog(
-                                    NovaDialogState(
-                                        title = strings.clearHistory,
-                                        message = strings.clearHistoryConfirm,
-                                        kind = DialogKind.WARNING,
-                                        confirmLabel = strings.delete,
-                                        cancelLabel = strings.cancel,
-                                        isDestructive = true,
-                                        onConfirm = { viewModel.clearBuildHistory() }
-                                    )
-                                )
-                            }
+                        onDeleteRecord = { rec, deleteRun, deleteRelease ->
+                            viewModel.deleteBuildRecord(rec, deleteRun, deleteRelease)
+                        },
+                        onClearHistory = { deleteRuns, deleteReleases ->
+                            viewModel.clearBuildHistory(deleteRuns, deleteReleases)
                         }
                     )
                 }

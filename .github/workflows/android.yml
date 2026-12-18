@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.4.apk
-          cp dist/NovaBuild-1.0.4.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.4.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.5.apk
+          cp dist/NovaBuild-1.0.5.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.5.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.4.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.4.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.5.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.5.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,17 +80,18 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.4
-          name: Nova Build v1.0.4
+          tag_name: v1.0.5
+          name: Nova Build v1.0.5
           make_latest: true
           body: |
-            ## Nova Build v1.0.4
-            - إصلاح تتبع مراحل البناء: المرحلة الجارية تظهر الآن بدائرة تحميل متحركة ولا تُعلَّم مكتملة قبل انتهاء خطوتها الفعلية في GitHub Actions.
-            - تحديث حالة المراحل مباشرة أثناء متابعة البناء دون إعادة تشغيل عامل المتابعة كل 5 ثوانٍ.
-            - منع تشغيل عمليتي بناء مكررتين لنفس الرفع (push + workflow_dispatch).
-            - زيادة مدة متابعة البناء إلى 60 دقيقة لدعم المشاريع الكبيرة.
-            - إضافة خيار حذف كل سجل عمليات البناء والنشر من الصفحة الرئيسية وصفحة سجل العمليات مع تأكيد قبل الحذف، وحذف أي عملية بشكل فردي.
+            ## Nova Build v1.0.5
+            - حذف المستودعات من GitHub مباشرة من صفحة مستودعات GitHub مع تأكيد، وحذف المشاريع المرتبطة بها من التطبيق.
+            - تحسين حذف المشروع: خيار حذف المستودع الحقيقي من GitHub مع التحقق من نجاح الحذف قبل إزالة البطاقة.
+            - حذف عمليات البناء من GitHub أيضاً: حذف Workflow Run مع Artifacts والسجلات، وحذف GitHub Release والوسم وملف APK.
+            - خيارات حذف السجل الكامل مع إمكانية حذف جميع عمليات GitHub المرتبطة.
+            - حذف الإصدار من صفحة الإصدارات يحذف الآن الـ Release والوسم (Tag) معاً.
+            - رسائل توضيحية لصلاحيات الحذف المطلوبة (delete_repo / Administration).
           files: |
-            dist/NovaBuild-1.0.4.apk
+            dist/NovaBuild-1.0.5.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt
