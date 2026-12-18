@@ -161,6 +161,12 @@ fun BuildProgressScreen(
                                             tint = palette.error,
                                             modifier = Modifier.size(20.dp)
                                         )
+                                        StageStatus.SKIPPED -> Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = palette.success.copy(alpha = 0.8f),
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                         StageStatus.PENDING -> Icon(
                                             Icons.Rounded.RadioButtonUnchecked,
                                             contentDescription = null,
@@ -175,6 +181,7 @@ fun BuildProgressScreen(
                                             StageStatus.COMPLETED -> palette.textPrimary
                                             StageStatus.RUNNING -> palette.accent
                                             StageStatus.FAILED -> palette.error
+                                            StageStatus.SKIPPED -> palette.textSecondary
                                             StageStatus.PENDING -> palette.textSecondary
                                         },
                                         fontWeight = if (stage.status == StageStatus.RUNNING) FontWeight.Bold else FontWeight.Medium,

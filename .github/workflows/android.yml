@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.9.apk
-          cp dist/NovaBuild-1.0.9.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.9.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.1.0.apk
+          cp dist/NovaBuild-1.1.0.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.1.0.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.9.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.9.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.1.0.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.1.0.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,16 +80,17 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.9
-          name: Nova Build v1.0.9
+          tag_name: v1.1.0
+          name: Nova Build v1.1.0
           make_latest: true
           body: |
-            ## Nova Build v1.0.9
-            - إصلاح "Git Repository is empty" عند رفع المشروع: إنشاء المستودع مع initial commit ثم تهيئة المستودع الفارغ تلقائياً عبر Contents API بدون branch عند الحاجة.
-            - بعد تهيئة المستودع الفارغ يتم إنشاء الفرع المطلوب تلقائياً وتعيينه كفرع افتراضي إن اختلف عن الافتراضي.
-            - إصلاح حذف المشاريع والمستودعات: إذا كان المستودع غير موجود على GitHub (404) يتم حذف بطاقة المشروع/المستودع من التطبيق بنجاح بدلاً من منع الحذف.
-            - عند فشل الرفع وحذف المستودع الجديد تلقائياً تُزال بطاقة المشروع غير الصالحة من القائمة وتبقى العملية الفاشلة في السجل.
+            ## Nova Build v1.1.0
+            - إصلاح دوائر مراحل البناء عند فشل التشغيل: المراحل التي تم تخطيها بعد الفشل تظهر الآن خضراء (SKIPPED) بدلاً من بقائها فارغة أو تدور للأبد.
+            - إيقاف مؤشر "تجهيز رابط التحميل المباشر" عند فشل البناء، وإكمال شريط التقدم إلى 100% عند انتهاء العملية (نجاح أو فشل).
+            - توحيد حالة المراحل النهائية في كل مسارات المتابعة (BuildMonitorWorker وRefresh) لمنع رجوع الدوائر إلى PENDING/RUNNING.
+            - استخراج أخطاء المترجم (javac/kotlin) من سجل GitHub Actions وعرضها في بطاقة الخطأ بدلاً من الاكتفاء بذيل Stacktrace.
+            - التعرف على خطوات GitHub Actions المتخطاة (skipped) وعدم اعتبارها مكتملة.
           files: |
-            dist/NovaBuild-1.0.9.apk
+            dist/NovaBuild-1.1.0.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

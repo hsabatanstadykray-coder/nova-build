@@ -171,7 +171,8 @@ enum class StageStatus {
     PENDING,
     RUNNING,
     COMPLETED,
-    FAILED
+    FAILED,
+    SKIPPED
 }
 
 data class BuildStage(

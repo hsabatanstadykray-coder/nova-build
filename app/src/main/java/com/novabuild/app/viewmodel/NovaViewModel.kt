@@ -254,10 +254,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         actionsUrl = run.htmlUrl,
                         errorMessage = errMsg,
                         logsExcerpt = logs,
+                        progressPercent = 100,
                         finishedAt = System.currentTimeMillis(),
-                        stages = updatedStages.map {
-                            if (it.status == StageStatus.RUNNING) it.copy(status = StageStatus.FAILED) else it
-                        }
+                        stages = updatedStages
                     )
                     localStore.upsertRecord(failedRecord)
                     updateProjectFromRecord(failedRecord)

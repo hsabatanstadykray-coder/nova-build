@@ -68,8 +68,8 @@ class BuildMonitorWorker(
                     matched.any { it.status == "completed" && it.conclusion == "failure" } -> StageStatus.FAILED
                     matched.any { it.status == "in_progress" } -> StageStatus.RUNNING
                     matched.any { it.status == "queued" } -> StageStatus.PENDING
-                    matched.all { it.status == "completed" && it.conclusion == "success" } -> StageStatus.COMPLETED
-                    matched.any { it.conclusion == "cancelled" || it.conclusion == "skipped" } -> StageStatus.COMPLETED
+                    matched.any { it.status == "completed" && it.conclusion == "success" } -> StageStatus.COMPLETED
+                    matched.any { it.conclusion == "cancelled" || it.conclusion == "skipped" } -> StageStatus.SKIPPED
                     else -> StageStatus.PENDING
                 }
             }
@@ -79,12 +79,18 @@ class BuildMonitorWorker(
                 (n.startsWith("set up ") && n != "set up job") || n.contains("setup java") || n.contains("setup android") || n.contains("setup gradle") || n.contains("setup flutter")
             }
             val envStatus = when {
-                envSteps.isEmpty() -> if (runStatus == "completed") StageStatus.COMPLETED else StageStatus.RUNNING
+                envSteps.isEmpty() -> when {
+                    runStatus == "completed" && conclusion == "success" -> StageStatus.COMPLETED
+                    runStatus == "completed" -> StageStatus.SKIPPED
+                    runStatus == "queued" -> StageStatus.PENDING
+                    else -> StageStatus.RUNNING
+                }
                 envSteps.any { it.status == "completed" && it.conclusion == "failure" } -> StageStatus.FAILED
                 envSteps.any { it.status == "in_progress" } -> StageStatus.RUNNING
-                envSteps.all { it.status == "completed" } -> StageStatus.COMPLETED
                 envSteps.any { it.status == "queued" } && envSteps.none { it.status == "completed" } ->
                     if (runStatus == "queued" || runStatus == "in_progress") StageStatus.RUNNING else StageStatus.PENDING
+                envSteps.any { it.status == "completed" && it.conclusion == "success" } -> StageStatus.COMPLETED
+                envSteps.all { it.status == "completed" } -> StageStatus.SKIPPED
                 else -> StageStatus.RUNNING
             }
 
@@ -96,12 +102,12 @@ class BuildMonitorWorker(
             val depsStatus = if (depsSteps.isEmpty()) {
                 when (envStatus) {
                     StageStatus.COMPLETED -> StageStatus.COMPLETED
-                    StageStatus.FAILED -> StageStatus.PENDING
-                    else -> if (runStatus == "queued") StageStatus.PENDING else StageStatus.PENDING
+                    StageStatus.FAILED -> StageStatus.SKIPPED
+                    StageStatus.SKIPPED -> StageStatus.SKIPPED
+                    else -> StageStatus.PENDING
                 }
             } else {
-                val st = aggregate(listOf("install dependencies", "install npm dependencies", "pub get", "install flutter dependencies", "dependencies"))
-                if (st == StageStatus.FAILED) StageStatus.FAILED else st
+                aggregate(listOf("install dependencies", "install npm dependencies", "pub get", "install flutter dependencies", "dependencies"))
             }
 
             val buildStatus = aggregate(listOf("build apk", "build release apk", "build android apk", "assemble", "build with gradle"))
@@ -109,26 +115,27 @@ class BuildMonitorWorker(
             val uploadStatus = aggregate(listOf("upload apk", "publish github release", "upload artifact"))
 
             val runSucceeded = runStatus == "completed" && conclusion == "success"
-            return current.map { stage ->
+            val computed = current.map { stage ->
                 val newStatus = when (stage.id) {
                     "verify", "prepare", "upload" -> StageStatus.COMPLETED
                     "env" -> envStatus
                     "deps" -> if (buildStatus == StageStatus.RUNNING || buildStatus == StageStatus.COMPLETED) StageStatus.COMPLETED else depsStatus
-                    "build" -> if (envStatus == StageStatus.FAILED) StageStatus.PENDING else buildStatus
+                    "build" -> if (envStatus == StageStatus.FAILED || envStatus == StageStatus.SKIPPED) StageStatus.PENDING else buildStatus
                     "extract" -> when {
-                        buildStatus == StageStatus.FAILED -> StageStatus.PENDING
+                        buildStatus == StageStatus.FAILED || buildStatus == StageStatus.SKIPPED -> StageStatus.SKIPPED
                         extractStatus != StageStatus.PENDING -> extractStatus
                         buildStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
                         else -> StageStatus.PENDING
                     }
                     "upload_apk" -> when {
-                        buildStatus == StageStatus.FAILED -> StageStatus.PENDING
+                        buildStatus == StageStatus.FAILED || buildStatus == StageStatus.SKIPPED -> StageStatus.SKIPPED
                         uploadStatus != StageStatus.PENDING -> uploadStatus
                         extractStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
                         else -> StageStatus.PENDING
                     }
                     "ready" -> when {
                         runSucceeded -> StageStatus.COMPLETED
+                        uploadStatus == StageStatus.FAILED -> StageStatus.SKIPPED
                         uploadStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
                         else -> StageStatus.PENDING
                     }
@@ -136,6 +143,29 @@ class BuildMonitorWorker(
                 }
                 stage.copy(status = newStatus)
             }
+
+            if (runStatus != "completed") return computed
+            if (runSucceeded) return computed.map { it.copy(status = StageStatus.COMPLETED) }
+
+            // Terminal failure/cancellation: resolve every circle so nothing stays pending or spinning.
+            val terminal = computed.toMutableList()
+            var failedIndex = terminal.indexOfFirst { it.status == StageStatus.FAILED }
+            if (failedIndex < 0) {
+                failedIndex = terminal.indexOfFirst { it.id == "build" }
+                if (failedIndex >= 0) {
+                    terminal[failedIndex] = terminal[failedIndex].copy(status = StageStatus.FAILED)
+                }
+            }
+            for (i in terminal.indices) {
+                val stage = terminal[i]
+                when {
+                    i > failedIndex && stage.status != StageStatus.COMPLETED ->
+                        terminal[i] = stage.copy(status = StageStatus.SKIPPED)
+                    stage.status == StageStatus.PENDING || stage.status == StageStatus.RUNNING ->
+                        terminal[i] = stage.copy(status = StageStatus.SKIPPED)
+                }
+            }
+            return terminal
         }
 
     }
@@ -215,8 +245,9 @@ class BuildMonitorWorker(
                                     status = OperationStatus.FAILED,
                                     errorMessage = failMsg,
                                     finishedAt = System.currentTimeMillis(),
+                                    progressPercent = 100,
                                     stages = updatedStages.map {
-                                        if (it.id == "extract" || it.id == "upload_apk") it.copy(status = StageStatus.FAILED) else it
+                                        if (it.id == "extract" || it.id == "upload_apk" || it.id == "ready") it.copy(status = StageStatus.FAILED) else it
                                     }
                                 )
                                 localStore.upsertRecord(failed)
@@ -279,10 +310,9 @@ class BuildMonitorWorker(
                                 actionsUrl = run.htmlUrl,
                                 errorMessage = errMsg,
                                 logsExcerpt = logs,
+                                progressPercent = 100,
                                 finishedAt = System.currentTimeMillis(),
-                                stages = updatedStages.map {
-                                    if (it.status == StageStatus.RUNNING) it.copy(status = StageStatus.FAILED) else it
-                                }
+                                stages = updatedStages
                             )
                             localStore.upsertRecord(failedRecord)
                             updateProjectStatus(localStore, failedRecord)

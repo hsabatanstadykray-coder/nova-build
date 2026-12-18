@@ -751,6 +751,11 @@ class GitHubApiClient {
         val cleanedLines = rawLog.lines().map { line ->
             line.replace(Regex("^\\d{4}-\\d{2}-\\d{2}T[0-9:.]+Z\\s?"), "")
         }
+        val compilerErrorIndex = cleanedLines.indexOfFirst { line ->
+            line.contains(": error:") ||
+                line.trimStart().startsWith("error:") ||
+                Regex("\\.(java|kt|kts|xml|gradle):\\d+: error").containsMatchIn(line)
+        }
         val markers = listOf(
             "What went wrong",
             "FAILURE: Build failed",
@@ -758,19 +763,23 @@ class GitHubApiClient {
             "Could not resolve all",
             "SDK location not found",
             "Unsupported class file major version",
-            "error:",
             "##[error]"
         )
-        var markerIndex = -1
-        for (marker in markers) {
-            val found = cleanedLines.indexOfLast { it.contains(marker, ignoreCase = true) }
-            if (found >= 0) {
-                markerIndex = found
-                break
+        val markerIndex = if (compilerErrorIndex >= 0) {
+            compilerErrorIndex
+        } else {
+            val firstMarker = cleanedLines.indexOfFirst { line ->
+                markers.any { line.contains(it, ignoreCase = true) }
+            }
+            if (firstMarker >= 0) {
+                firstMarker
+            } else {
+                val fallback = cleanedLines.indexOfFirst { it.contains("error:", ignoreCase = true) }
+                fallback
             }
         }
         val excerpt = if (markerIndex >= 0) {
-            val start = (markerIndex - 6).coerceAtLeast(0)
+            val start = (markerIndex - 3).coerceAtLeast(0)
             cleanedLines.subList(start, minOf(cleanedLines.size, start + 260)).joinToString("\n")
         } else {
             cleanedLines.takeLast(180).joinToString("\n")
