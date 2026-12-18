@@ -18,7 +18,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-class LocalDataStore(context: Context) {
+class LocalDataStore private constructor(context: Context) {
+    companion object {
+        @Volatile
+        private var INSTANCE: LocalDataStore? = null
+
+        fun getInstance(context: Context): LocalDataStore =
+            INSTANCE ?: synchronized(this) {
+                INSTANCE ?: LocalDataStore(context.applicationContext).also { INSTANCE = it }
+            }
+    }
     private val storeDir = File(context.filesDir, "nova_store").apply { mkdirs() }
     private val projectsFile = File(storeDir, "projects.json")
     private val recordsFile = File(storeDir, "records.json")

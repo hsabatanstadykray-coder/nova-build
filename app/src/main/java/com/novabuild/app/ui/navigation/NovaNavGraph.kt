@@ -327,6 +327,7 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                     BuildProgressScreen(
                         record = rec,
                         onBack = { navController.popBackStack() },
+                        onRefreshStatus = { viewModel.refreshBuildRecord(it) },
                         onBuildSucceeded = { succeeded ->
                             navController.navigate("build_success/${succeeded.id}") {
                                 popUpTo("build_progress/${succeeded.id}") { inclusive = true }

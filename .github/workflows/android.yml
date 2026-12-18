@@ -38,16 +38,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.0.apk
-          cp dist/NovaBuild-1.0.0.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.0.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.1.apk
+          cp dist/NovaBuild-1.0.1.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.1.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.0.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.0.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.1.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.1.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -60,15 +60,15 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Nova Build v1.0.0
+          tag_name: v1.0.1
+          name: Nova Build v1.0.1
           make_latest: true
           body: |
-            ## Nova Build v1.0.0
-            تطبيق Android احترافي أصلي (Kotlin + Jetpack Compose) لإدارة المشاريع البرمجية ورفعها إلى GitHub وبناء APK عبر GitHub Actions ونشر المواقع على Netlify.
-
-            - **NovaBuild-1.0.0.apk** — ملف التثبيت المباشر على Android 8.0+.
+            ## Nova Build v1.0.1
+            - تفعيل الإخفاء التلقائي لأزرار الهاتف السفلية (Immersive Sticky Navigation) مع ظهورها عند السحب من الأسفل.
+            - إضافة هوامش آمنة لأزرار المعالج وشاشات البناء حتى لا تختفي خلف أزرار النظام.
+            - توحيد مخزن البيانات (LocalDataStore Singleton) والتحديث الحي لمتابعة حالة GitHub Actions مباشرة.
           files: |
-            dist/NovaBuild-1.0.0.apk
+            dist/NovaBuild-1.0.1.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

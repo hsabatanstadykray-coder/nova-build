@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,8 +20,10 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +56,7 @@ import kotlinx.coroutines.delay
 fun BuildProgressScreen(
     record: BuildRecord?,
     onBack: () -> Unit,
+    onRefreshStatus: (String) -> Unit,
     onBuildSucceeded: (BuildRecord) -> Unit
 ) {
     val context = LocalContext.current
@@ -60,11 +64,16 @@ fun BuildProgressScreen(
     val strings = LocalStrings.current
 
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(record?.status) {
-        if (record?.status == OperationStatus.IN_PROGRESS) {
+    LaunchedEffect(record?.id, record?.status) {
+        if (record != null && record.status == OperationStatus.IN_PROGRESS) {
+            var tick = 0
             while (true) {
+                if (tick % 5 == 0) {
+                    onRefreshStatus(record.id)
+                }
                 delay(1000)
                 nowMillis = System.currentTimeMillis()
+                tick++
             }
         }
     }
@@ -82,7 +91,14 @@ fun BuildProgressScreen(
                 title = strings.buildingTitle,
                 subtitle = record?.projectName,
                 showBack = true,
-                onBack = onBack
+                onBack = onBack,
+                trailingAction = {
+                    if (record != null && record.status == OperationStatus.IN_PROGRESS) {
+                        IconButton(onClick = { onRefreshStatus(record.id) }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = strings.refresh, tint = palette.accent)
+                        }
+                    }
+                }
             )
 
             if (record == null) {
@@ -92,6 +108,7 @@ fun BuildProgressScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)

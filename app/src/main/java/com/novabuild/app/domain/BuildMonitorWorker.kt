@@ -60,7 +60,7 @@ class BuildMonitorWorker(
         val branch = inputData.getString(KEY_BRANCH) ?: "main"
 
         val prefs = PreferencesStore(applicationContext)
-        val localStore = LocalDataStore(applicationContext)
+        val localStore = LocalDataStore.getInstance(applicationContext)
         val api = GitHubApiClient()
 
         val token = prefs.getGitHubToken()
@@ -78,6 +78,7 @@ class BuildMonitorWorker(
                 var runId = currentRecord.runId
                 if (runId == 0L) {
                     val runs = api.listWorkflowRuns(token, owner, repo, branch)
+                        .ifEmpty { api.listWorkflowRuns(token, owner, repo, null) }
                     val matched = runs.firstOrNull {
                         it.status != "completed" || attempts <= 4
                     } ?: runs.firstOrNull()
@@ -88,6 +89,7 @@ class BuildMonitorWorker(
                             runNumber = matched.runNumber,
                             actionsUrl = matched.htmlUrl
                         )
+                        localStore.upsertRecord(currentRecord)
                     }
                 }
 
@@ -222,18 +224,22 @@ class BuildMonitorWorker(
                     }
                 }
             } catch (e: ApiException) {
-                if (e.isAuthError) {
+                if (e.isAuthError || e.isPermissionError) {
                     val failed = currentRecord.copy(
                         status = OperationStatus.FAILED,
-                        errorMessage = "GitHub Token expired or invalid (401)",
+                        errorMessage = if (e.isAuthError) {
+                            "GitHub Token expired or invalid (401)"
+                        } else {
+                            "Missing GitHub Actions permission (403): ${e.message}"
+                        },
                         finishedAt = System.currentTimeMillis()
                     )
                     localStore.upsertRecord(failed)
                     localStore.addNotification(
                         AppNotification(
                             id = "notif_${System.currentTimeMillis()}",
-                            category = NotificationCategory.TOKEN_EXPIRED,
-                            title = "GitHub Token Expired",
+                            category = if (e.isAuthError) NotificationCategory.TOKEN_EXPIRED else NotificationCategory.INSUFFICIENT_PERMS,
+                            title = if (e.isAuthError) "GitHub Token Expired" else "Insufficient GitHub Permissions",
                             message = e.message
                         )
                     )

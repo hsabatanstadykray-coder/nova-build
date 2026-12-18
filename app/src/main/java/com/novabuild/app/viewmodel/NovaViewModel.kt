@@ -58,7 +58,7 @@ import java.util.UUID
 class NovaViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     val prefs = PreferencesStore(appContext)
-    val localStore = LocalDataStore(appContext)
+    val localStore = LocalDataStore.getInstance(appContext)
     val gitHubApi = GitHubApiClient()
     val netlifyApi = NetlifyApiClient()
 
@@ -173,6 +173,76 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveNotificationSettings(settings: NotificationSettings) {
         viewModelScope.launch { prefs.saveNotificationSettings(settings) }
+    }
+
+    fun refreshBuildRecord(recordId: String) {
+        viewModelScope.launch {
+            val rec = localStore.records.value.firstOrNull { it.id == recordId } ?: return@launch
+            if (rec.status != OperationStatus.IN_PROGRESS || !rec.repoFullName.contains("/")) return@launch
+            val parts = rec.repoFullName.split("/")
+            if (parts.size != 2) return@launch
+            val owner = parts[0]
+            val repo = parts[1]
+            val token = prefs.getGitHubToken()
+            if (token.isBlank()) return@launch
+            try {
+                var runId = rec.runId
+                if (runId == 0L) {
+                    val runs = gitHubApi.listWorkflowRuns(token, owner, repo, rec.branch)
+                        .ifEmpty { gitHubApi.listWorkflowRuns(token, owner, repo, null) }
+                    val matched = runs.firstOrNull { it.status != "completed" } ?: runs.firstOrNull()
+                    if (matched != null) {
+                        runId = matched.id
+                        localStore.upsertRecord(
+                            rec.copy(runId = matched.id, runNumber = matched.runNumber, actionsUrl = matched.htmlUrl)
+                        )
+                    }
+                }
+                if (runId != 0L) {
+                    val run = gitHubApi.getWorkflowRun(token, owner, repo, runId)
+                    if (run.status == "completed" && run.conclusion == "success") {
+                        val artifacts = gitHubApi.listRunArtifacts(token, owner, repo, runId).filter { !it.expired }
+                        val releases = try { gitHubApi.listReleases(token, owner, repo) } catch (_: Exception) { emptyList() }
+                        val apkRelease = releases.firstOrNull { rel -> rel.assets.any { it.name.endsWith(".apk", true) } }
+                        val apkAsset = apkRelease?.assets?.firstOrNull { it.name.endsWith(".apk", true) }
+                        val apkArtifact = artifacts.firstOrNull { it.name.contains("apk", true) } ?: artifacts.firstOrNull()
+                        if (apkAsset != null || apkArtifact != null) {
+                            localStore.upsertRecord(
+                                rec.copy(
+                                    status = OperationStatus.SUCCESS,
+                                    runId = run.id,
+                                    runNumber = run.runNumber,
+                                    actionsUrl = run.htmlUrl,
+                                    releaseUrl = apkRelease?.htmlUrl.orEmpty(),
+                                    apkDownloadUrl = apkAsset?.browserDownloadUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                                    apkApiDownloadUrl = apkAsset?.apiUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                                    apkFileName = apkAsset?.name ?: "${apkArtifact?.name ?: rec.projectName}.apk",
+                                    apkSizeBytes = apkAsset?.size ?: apkArtifact?.sizeInBytes ?: 0L,
+                                    apkVersion = apkRelease?.tagName.orEmpty(),
+                                    apkSourceLabel = if (apkAsset != null) "GitHub Release" else "GitHub Actions Artifact",
+                                    progressPercent = 100,
+                                    finishedAt = System.currentTimeMillis(),
+                                    stages = rec.stages.map { it.copy(status = StageStatus.COMPLETED) }
+                                )
+                            )
+                            return@launch
+                        }
+                    }
+                }
+                BuildMonitorWorker.enqueue(appContext, rec.id, owner, repo, rec.branch)
+            } catch (e: ApiException) {
+                if (e.isAuthError || e.isPermissionError) {
+                    localStore.upsertRecord(
+                        rec.copy(
+                            status = OperationStatus.FAILED,
+                            errorMessage = e.message,
+                            finishedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     // --- GitHub Auth & Repos ---
