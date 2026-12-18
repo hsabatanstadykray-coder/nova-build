@@ -12,6 +12,7 @@ import com.novabuild.app.model.GitHubRepo
 import com.novabuild.app.model.GitHubUser
 import com.novabuild.app.model.GitHubWorkflowRun
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -150,7 +151,7 @@ class GitHubApiClient {
             if (candidate.lowercase() in lowerExisting) continue
             onAttempt(candidate)
             try {
-                return createRepository(token, candidate, description, isPrivate, autoInit = false)
+                return createRepository(token, candidate, description, isPrivate, autoInit = true)
             } catch (e: ApiException) {
                 lastError = e
                 val msg = e.message.lowercase()
@@ -346,87 +347,133 @@ class GitHubApiClient {
 
     suspend fun ensureBranchExists(token: String, owner: String, repo: String, branch: String): Pair<String, String> {
         val cleanBranch = branch.trim().ifBlank { "main" }
-        var lastError: ApiException? = null
-        // Fast path: branch already exists
-        try {
-            val headSha = getBranchHeadSha(token, owner, repo, cleanBranch)
-            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
-            return headSha to treeSha
+
+        suspend fun tryHeadTree(branchName: String): Pair<String, String>? = try {
+            val head = getBranchHeadSha(token, owner, repo, branchName)
+            val tree = getCommitTreeSha(token, owner, repo, head)
+            head to tree
         } catch (e: ApiException) {
-            if (e.statusCode !in listOf(404, 409, 422)) throw e
-            lastError = e
+            if (e.isAuthError || e.isPermissionError) throw e
+            null
         }
 
-        // Branch may not exist yet (new/empty repo or different default branch)
-        val branches = try {
+        suspend fun branchesSafely(): List<GitHubBranch> = try {
             listBranches(token, owner, repo)
-        } catch (_: Exception) {
+        } catch (e: ApiException) {
+            if (e.isAuthError || e.isPermissionError) throw e
             emptyList()
         }
 
-        val existingTarget = branches.firstOrNull { it.name.equals(cleanBranch, ignoreCase = true) }
-        if (existingTarget != null) {
-            val headSha = try {
-                getBranchHeadSha(token, owner, repo, cleanBranch)
-            } catch (_: Exception) {
-                existingTarget.commitSha
-            }
-            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
-            return headSha to treeSha
+        // 1) Branch already exists
+        tryHeadTree(cleanBranch)?.let { return it }
+
+        // 2) Repo may still be initializing (auto_init can be briefly empty)
+        var branches = branchesSafely()
+        var waits = 0
+        while (branches.isEmpty() && waits < 3) {
+            delay(800L * (waits + 1))
+            tryHeadTree(cleanBranch)?.let { return it }
+            branches = branchesSafely()
+            waits++
         }
 
-        val baseBranch = branches.firstOrNull()
-        if (baseBranch != null) {
-            try {
-                createBranch(token, owner, repo, cleanBranch, baseBranch.commitSha)
-            } catch (e: ApiException) {
-                // 422: ref already exists (race) -> reuse it
-                if (e.statusCode != 422) throw e
-            }
-            val headSha = try {
-                getBranchHeadSha(token, owner, repo, cleanBranch)
-            } catch (_: Exception) {
-                baseBranch.commitSha
-            }
-            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
-            return headSha to treeSha
+        // 3) Target branch is missing but other branches exist: create it from the default branch
+        val target = branches.firstOrNull { it.name.equals(cleanBranch, ignoreCase = true) }
+        if (target != null) {
+            val head = tryHeadTree(cleanBranch)?.first ?: target.commitSha
+            val tree = try { getCommitTreeSha(token, owner, repo, head) } catch (_: Exception) { null }
+            if (tree != null) return head to tree
         }
-
-        // Completely empty repository: initialize it with a deterministic first commit via Git Data API.
-        // (Contents API PUT with a branch can fail with "Object does not exist" on empty repos.)
-        val readmeBytes = "# $repo\n\nInitialized by Nova Build.\n".toByteArray(Charsets.UTF_8)
-        val blobSha = createBlob(token, owner, repo, readmeBytes)
-        val treeItems = listOf(Triple("README.md", "100644", blobSha))
-        val treeSha = createTree(token, owner, repo, null, treeItems)
-        val commitSha = createCommit(
-            token = token,
-            owner = owner,
-            repo = repo,
-            message = "chore: initialize repository",
-            treeSha = treeSha,
-            parentSha = null
-        )
-        try {
-            createRef(token, owner, repo, cleanBranch, commitSha)
-        } catch (e: ApiException) {
-            if (e.statusCode == 422) {
-                // Ref appeared concurrently (e.g. auto init finished): use the real head if available
+        val base = branches.firstOrNull()
+        if (base != null) {
+            val baseHead = base.commitSha
+            val baseTree = try { getCommitTreeSha(token, owner, repo, baseHead) } catch (_: Exception) { null }
+            if (baseTree != null) {
                 try {
-                    val headSha = getBranchHeadSha(token, owner, repo, cleanBranch)
-                    val realTree = getCommitTreeSha(token, owner, repo, headSha)
-                    return headSha to realTree
-                } catch (_: Exception) {
-                    throw lastError ?: e
+                    createBranch(token, owner, repo, cleanBranch, baseHead)
+                } catch (e: ApiException) {
+                    if (e.statusCode != 422) throw e
+                }
+                tryHeadTree(cleanBranch)?.let { return it }
+                // Branch ref created at baseHead; its commit/tree are the same
+                return baseHead to baseTree
+            }
+        }
+
+        // 4) Completely empty repository: create the first commit through the Contents API
+        //    WITHOUT a branch parameter (Git Data API blob/tree endpoints return 409 on empty repos;
+        //    putting a file with a branch parameter can fail with "Object does not exist").
+        val readmePath = "README.md"
+        try {
+            createInitialFile(
+                token = token,
+                owner = owner,
+                repo = repo,
+                path = readmePath,
+                bytes = "# $repo\n\nInitialized by Nova Build.\n".toByteArray(Charsets.UTF_8),
+                message = "chore: initialize repository"
+            )
+        } catch (e: ApiException) {
+            // 422 usually means the initial commit already appeared concurrently
+            if (e.statusCode != 422 && e.statusCode != 409) throw e
+        }
+
+        // Poll for the newly created branch
+        for (attempt in 0 until 6) {
+            tryHeadTree(cleanBranch)?.let { return it }
+            if (attempt < 5) delay(600L * (attempt + 1))
+        }
+        branches = branchesSafely()
+        val created = branches.firstOrNull { it.name.equals(cleanBranch, ignoreCase = true) }
+            ?: branches.firstOrNull()
+        if (created != null) {
+            val head = created.commitSha.ifBlank { tryHeadTree(created.name)?.first.orEmpty() }
+            if (head.isNotBlank()) {
+                val tree = try { getCommitTreeSha(token, owner, repo, head) } catch (_: Exception) { null }
+                if (tree != null) {
+                    if (!created.name.equals(cleanBranch, ignoreCase = true)) {
+                        try {
+                            createRef(token, owner, repo, cleanBranch, head)
+                        } catch (e: ApiException) {
+                            if (e.statusCode != 422) throw e
+                        }
+                    }
+                    try {
+                        updateDefaultBranch(token, owner, repo, cleanBranch)
+                    } catch (_: Exception) {
+                    }
+                    val targetHead = tryHeadTree(cleanBranch)
+                    return targetHead ?: (head to tree)
                 }
             }
-            throw e
         }
-        // Best-effort: make sure the default branch points to the initialized branch
-        try {
-            updateDefaultBranch(token, owner, repo, cleanBranch)
-        } catch (_: Exception) {
-        }
-        return commitSha to treeSha
+        // Final direct attempt for target branch
+        tryHeadTree(cleanBranch)?.let { return it }
+        throw IllegalStateException("Repository initialized but branch '$cleanBranch' could not be resolved")
+    }
+
+    suspend fun createInitialFile(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        bytes: ByteArray,
+        message: String
+    ) {
+        val cleanPath = path.trimStart('/')
+        val encodedPath = cleanPath.split("/").joinToString("/") { encodeSegment(it) }
+        val payload = JSONObject().apply {
+            put("message", message)
+            put("content", Base64.encodeToString(bytes, Base64.NO_WRAP))
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/contents/$encodedPath", token)
+                    .put(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
     }
 
     suspend fun createRef(token: String, owner: String, repo: String, branch: String, sha: String) {

@@ -786,8 +786,36 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _gitHubLoading.value = true
+            var alreadyGone = false
             try {
                 gitHubApi.deleteRepository(token, repo.ownerLogin, repo.name)
+            } catch (e: ApiException) {
+                if (e.statusCode == 404) {
+                    // Already deleted on GitHub or insufficient visibility: allow local cleanup
+                    alreadyGone = true
+                } else {
+                    _gitHubLoading.value = false
+                    showDialog(
+                        NovaDialogState(
+                            title = "تعذر حذف المستودع",
+                            message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText(),
+                            kind = DialogKind.ERROR
+                        )
+                    )
+                    return@launch
+                }
+            } catch (e: Exception) {
+                _gitHubLoading.value = false
+                showDialog(
+                    NovaDialogState(
+                        title = "تعذر حذف المستودع",
+                        message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText(),
+                        kind = DialogKind.ERROR
+                    )
+                )
+                return@launch
+            }
+            try {
                 _repos.value = _repos.value.filterNot {
                     it.ownerLogin.equals(repo.ownerLogin, true) && it.name.equals(repo.name, true)
                 }
@@ -801,20 +829,16 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     localStore.deleteProject(proj.id)
                 }
+                val suffix = if (removedProjects.isNotEmpty()) "\nوتم حذف ${removedProjects.size} مشروع مرتبط من قائمة التطبيق." else ""
                 showDialog(
                     NovaDialogState(
-                        title = "تم حذف المستودع",
-                        message = "تم حذف ${repo.fullName} من GitHub نهائياً." +
-                            if (removedProjects.isNotEmpty()) "\nوتم حذف ${removedProjects.size} مشروع مرتبط من قائمة التطبيق." else "",
+                        title = if (alreadyGone) "المستودع غير موجود بالفعل" else "تم حذف المستودع",
+                        message = if (alreadyGone) {
+                            "المستودع ${repo.fullName} غير موجود على GitHub (ربما حُذف مسبقاً). تم حذف بياناته من التطبيق.$suffix"
+                        } else {
+                            "تم حذف ${repo.fullName} من GitHub نهائياً.$suffix"
+                        },
                         kind = DialogKind.SUCCESS
-                    )
-                )
-            } catch (e: Exception) {
-                showDialog(
-                    NovaDialogState(
-                        title = "تعذر حذف المستودع",
-                        message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText(),
-                        kind = DialogKind.ERROR
                     )
                 )
             } finally {
@@ -900,6 +924,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
             var createdNewRepo: GitHubRepo? = null
             var uploadCompleted = false
+            var rolledBackCreatedRepo = false
             var insertedProjectId: String? = null
             var insertedRecordId: String? = null
             try {
@@ -1108,6 +1133,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     if (token.isNotBlank()) {
                         try {
                             gitHubApi.deleteRepository(token, createdNewRepo!!.ownerLogin, createdNewRepo!!.name)
+                            rolledBackCreatedRepo = true
                         } catch (_: Exception) {
                         }
                     }
@@ -1129,8 +1155,13 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         localStore.upsertRecord(failed)
                         insertedProjectId?.let { pid ->
-                            localStore.projects.value.firstOrNull { it.id == pid }?.let { proj ->
-                                localStore.upsertProject(proj.copy(lastBuildStatus = OperationStatus.FAILED, lastBuildAt = System.currentTimeMillis()))
+                            if (rolledBackCreatedRepo) {
+                                // Repo was rolled back, so remove the unusable project card; failed record stays in history
+                                localStore.deleteProject(pid)
+                            } else {
+                                localStore.projects.value.firstOrNull { it.id == pid }?.let { proj ->
+                                    localStore.upsertProject(proj.copy(lastBuildStatus = OperationStatus.FAILED, lastBuildAt = System.currentTimeMillis()))
+                                }
                             }
                         }
                     }
@@ -1244,6 +1275,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProject(project: ProjectItem, alsoDeleteRemoteRepo: Boolean) {
         viewModelScope.launch {
             val hasRepo = project.repoOwner.isNotBlank() && project.repoName.isNotBlank()
+            var remoteMissing = false
+            var remoteDeleted = false
             if (alsoDeleteRemoteRepo && hasRepo) {
                 val token = prefs.getGitHubToken()
                 if (token.isBlank()) {
@@ -1252,10 +1285,30 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 try {
                     gitHubApi.deleteRepository(token, project.repoOwner, project.repoName)
+                    remoteDeleted = true
                     _repos.value = _repos.value.filterNot {
                         it.ownerLogin.equals(project.repoOwner, true) && it.name.equals(project.repoName, true)
                     }
                     if (_selectedRepo.value?.fullName.equals(project.fullRepoName, true)) _selectedRepo.value = null
+                } catch (e: ApiException) {
+                    if (e.statusCode == 404) {
+                        // Already deleted on GitHub (e.g. rolled back after a failed upload) -> allow local deletion
+                        remoteMissing = true
+                        _repos.value = _repos.value.filterNot {
+                            it.ownerLogin.equals(project.repoOwner, true) && it.name.equals(project.repoName, true)
+                        }
+                        if (_selectedRepo.value?.fullName.equals(project.fullRepoName, true)) _selectedRepo.value = null
+                    } else {
+                        showDialog(
+                            NovaDialogState(
+                                title = "تعذر حذف المستودع من GitHub",
+                                message = (e.message ?: "Repository deletion failed") + "\n\n" + deletePermissionHintText() +
+                                    "\n\nلم يتم حذف بطاقة المشروع من التطبيق. يمكنك إعادة المحاولة أو حذف البطاقة فقط بدون المستودع.",
+                                kind = DialogKind.ERROR
+                            )
+                        )
+                        return@launch
+                    }
                 } catch (e: Exception) {
                     showDialog(
                         NovaDialogState(
@@ -1273,13 +1326,12 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
             localStore.deleteProject(project.id)
             if (alsoDeleteRemoteRepo && hasRepo) {
-                showDialog(
-                    NovaDialogState(
-                        title = "تم الحذف",
-                        message = "تم حذف بطاقة المشروع من التطبيق وحذف المستودع ${project.fullRepoName} من GitHub نهائياً.",
-                        kind = DialogKind.SUCCESS
-                    )
-                )
+                val msg = when {
+                    remoteDeleted -> "تم حذف بطاقة المشروع من التطبيق وحذف المستودع ${project.fullRepoName} من GitHub نهائياً."
+                    remoteMissing -> "تم حذف بطاقة المشروع من التطبيق. المستودع ${project.fullRepoName} غير موجود على GitHub (ربما حُذف مسبقاً)."
+                    else -> "تم حذف بطاقة المشروع من التطبيق."
+                }
+                showDialog(NovaDialogState("تم الحذف", msg, DialogKind.SUCCESS))
             }
         }
     }

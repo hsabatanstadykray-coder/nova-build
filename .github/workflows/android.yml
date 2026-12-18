@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.8.apk
-          cp dist/NovaBuild-1.0.8.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.8.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.9.apk
+          cp dist/NovaBuild-1.0.9.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.9.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.8.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.8.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.9.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.9.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,16 +80,16 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.8
-          name: Nova Build v1.0.8
+          tag_name: v1.0.9
+          name: Nova Build v1.0.9
           make_latest: true
           body: |
-            ## Nova Build v1.0.8
-            - تتبع عملية Nova Build فقط وعدم الالتقاط الخاطئ لأي Workflow آخر موجود في المشروع (مثل .github/workflows الأخرى) عند قراءة حالة GitHub Actions.
-            - عرض اسم ملف الـ Workflow ضمن رسالة الفشل لتوضيح العملية التي فشلت.
-            - رسالة تشخيصية أوضح عندما يفشل الـ Workflow قبل بدء أي Job (غالباً YAML غير صالح أو Actions معطلة).
-            - زيادة مدة انتظار ظهور Run الناتج عن push لتجنب تشغيل Run مكرر عبر workflow_dispatch.
+            ## Nova Build v1.0.9
+            - إصلاح "Git Repository is empty" عند رفع المشروع: إنشاء المستودع مع initial commit ثم تهيئة المستودع الفارغ تلقائياً عبر Contents API بدون branch عند الحاجة.
+            - بعد تهيئة المستودع الفارغ يتم إنشاء الفرع المطلوب تلقائياً وتعيينه كفرع افتراضي إن اختلف عن الافتراضي.
+            - إصلاح حذف المشاريع والمستودعات: إذا كان المستودع غير موجود على GitHub (404) يتم حذف بطاقة المشروع/المستودع من التطبيق بنجاح بدلاً من منع الحذف.
+            - عند فشل الرفع وحذف المستودع الجديد تلقائياً تُزال بطاقة المشروع غير الصالحة من القائمة وتبقى العملية الفاشلة في السجل.
           files: |
-            dist/NovaBuild-1.0.8.apk
+            dist/NovaBuild-1.0.9.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt
