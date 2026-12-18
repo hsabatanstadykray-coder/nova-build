@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.5.apk
-          cp dist/NovaBuild-1.0.5.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.5.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.6.apk
+          cp dist/NovaBuild-1.0.6.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.6.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.5.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.5.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.6.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.6.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,18 +80,17 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.5
-          name: Nova Build v1.0.5
+          tag_name: v1.0.6
+          name: Nova Build v1.0.6
           make_latest: true
           body: |
-            ## Nova Build v1.0.5
-            - حذف المستودعات من GitHub مباشرة من صفحة مستودعات GitHub مع تأكيد، وحذف المشاريع المرتبطة بها من التطبيق.
-            - تحسين حذف المشروع: خيار حذف المستودع الحقيقي من GitHub مع التحقق من نجاح الحذف قبل إزالة البطاقة.
-            - حذف عمليات البناء من GitHub أيضاً: حذف Workflow Run مع Artifacts والسجلات، وحذف GitHub Release والوسم وملف APK.
-            - خيارات حذف السجل الكامل مع إمكانية حذف جميع عمليات GitHub المرتبطة.
-            - حذف الإصدار من صفحة الإصدارات يحذف الآن الـ Release والوسم (Tag) معاً.
-            - رسائل توضيحية لصلاحيات الحذف المطلوبة (delete_repo / Administration).
+            ## Nova Build v1.0.6
+            - إظهار أزرار التنقل السفلية للهاتف (الرجوع، الرئيسية، التطبيقات الأخيرة) بشكل دائم مثل الصورة.
+            - إظهار القائمة السفلية للتطبيق فوق أزرار الهاتف مباشرة مع احترام مساحة النظام.
+            - رفع جميع الشاشات والأزرار السفلية (البناء، التالي/السابق، أزرار النشر وغيرها) فوق شريط أزرار الهاتف.
+            - إضافة مساحة سفلية كافية في القوائم حتى لا يختفي آخر عنصر خلف القائمة السفلية أو أزرار الهاتف.
+            - ضبط ألوان شريط النظام لتتناسب مع الوضع الداكن.
           files: |
-            dist/NovaBuild-1.0.5.apk
+            dist/NovaBuild-1.0.6.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

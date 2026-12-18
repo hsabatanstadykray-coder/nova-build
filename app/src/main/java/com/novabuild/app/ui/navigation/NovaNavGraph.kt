@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -147,6 +148,7 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
             NavHost(
                 navController = navController,
                 startDestination = Routes.SPLASH,
+                modifier = Modifier.fillMaxSize().navigationBarsPadding(),
                 enterTransition = { fadeIn(tween(220)) },
                 exitTransition = { fadeOut(tween(180)) }
             ) {

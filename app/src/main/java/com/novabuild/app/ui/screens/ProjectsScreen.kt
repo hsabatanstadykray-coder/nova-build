@@ -116,7 +116,7 @@ fun ProjectsScreen(
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 96.dp)
+                    contentPadding = PaddingValues(bottom = 108.dp)
                 ) {
                     items(filtered, key = { it.id }) { proj ->
                         var menuOpen by remember { mutableStateOf(false) }
