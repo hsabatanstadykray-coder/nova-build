@@ -58,16 +58,16 @@ jobs:
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.7.apk
-          cp dist/NovaBuild-1.0.7.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.7.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.8.apk
+          cp dist/NovaBuild-1.0.8.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.8.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.7.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.7.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.8.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.8.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -80,17 +80,16 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.7
-          name: Nova Build v1.0.7
+          tag_name: v1.0.8
+          name: Nova Build v1.0.8
           make_latest: true
           body: |
-            ## Nova Build v1.0.7
-            - إصلاح خطأ "Object does not exist" عند رفع المشاريع الجديدة إلى GitHub.
-            - تهيئة المستودع الجديد بشكل موثوق عبر Git Data API (Blob/Tree/Commit/Ref) بدلاً من الاعتماد على auto_init أو Contents API على مستودع فارغ.
-            - معالجة الفرع الافتراضي تلقائياً إذا كان مختلفاً أو المستودع فارغاً، مع تعيين الفرع الافتراضي بعد التهيئة.
-            - رسائل خطأ أوضح لمراحل الرفع (Blob / Tree / Commit / Update Branch).
-            - عند فشل الرفع يتم تسجيل العملية كفاشلة وتنظيف المستودع الجديد الفارغ تلقائياً.
+            ## Nova Build v1.0.8
+            - تتبع عملية Nova Build فقط وعدم الالتقاط الخاطئ لأي Workflow آخر موجود في المشروع (مثل .github/workflows الأخرى) عند قراءة حالة GitHub Actions.
+            - عرض اسم ملف الـ Workflow ضمن رسالة الفشل لتوضيح العملية التي فشلت.
+            - رسالة تشخيصية أوضح عندما يفشل الـ Workflow قبل بدء أي Job (غالباً YAML غير صالح أو Actions معطلة).
+            - زيادة مدة انتظار ظهور Run الناتج عن push لتجنب تشغيل Run مكرر عبر workflow_dispatch.
           files: |
-            dist/NovaBuild-1.0.7.apk
+            dist/NovaBuild-1.0.8.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

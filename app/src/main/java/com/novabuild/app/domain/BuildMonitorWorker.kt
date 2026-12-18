@@ -170,8 +170,8 @@ class BuildMonitorWorker(
                 currentRecord = latestRecord
                 var runId = currentRecord.runId
                 if (runId == 0L) {
-                    val runs = api.listWorkflowRuns(token, owner, repo, branch)
-                        .ifEmpty { api.listWorkflowRuns(token, owner, repo, null) }
+                    val runs = api.listNovaWorkflowRuns(token, owner, repo, branch)
+                        .ifEmpty { api.listNovaWorkflowRuns(token, owner, repo, null) }
                     val matched = runs.firstOrNull {
                         it.status != "completed" || attempts <= 4
                     } ?: runs.firstOrNull()
@@ -269,6 +269,8 @@ class BuildMonitorWorker(
                             val errMsg = buildString {
                                 append("GitHub Actions conclusion: ${run.conclusion}")
                                 if (!failedStep.isNullOrBlank()) append(" (Failed step: $failedStep)")
+                                else if (jobs.isEmpty()) append(" (Workflow failed before starting any job - usually invalid workflow YAML or disabled Actions)")
+                                if (run.workflowPath.isNotBlank()) append(" [${run.workflowPath.substringAfterLast('/')}]")
                             }
                             val failedRecord = currentRecord.copy(
                                 status = OperationStatus.FAILED,

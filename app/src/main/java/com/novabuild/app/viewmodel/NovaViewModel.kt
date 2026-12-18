@@ -190,8 +190,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 var current = rec
                 var runId = current.runId
                 if (runId == 0L) {
-                    val runs = gitHubApi.listWorkflowRuns(token, owner, repo, current.branch)
-                        .ifEmpty { gitHubApi.listWorkflowRuns(token, owner, repo, null) }
+                    val runs = gitHubApi.listNovaWorkflowRuns(token, owner, repo, current.branch)
+                        .ifEmpty { gitHubApi.listNovaWorkflowRuns(token, owner, repo, null) }
                     val matched = runs.firstOrNull { it.status != "completed" } ?: runs.firstOrNull()
                     if (matched != null) {
                         runId = matched.id
@@ -244,6 +244,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     val errMsg = buildString {
                         append("GitHub Actions conclusion: ${run.conclusion}")
                         if (!failedStep.isNullOrBlank()) append(" (Failed step: $failedStep)")
+                        else if (jobs.isEmpty()) append(" (Workflow failed before starting any job - usually invalid workflow YAML or disabled Actions)")
+                        if (run.workflowPath.isNotBlank()) append(" [${run.workflowPath.substringAfterLast('/')}]")
                     }
                     val failedRecord = current.copy(
                         status = OperationStatus.FAILED,
@@ -969,7 +971,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
 
                 val preExistingRunIds: Set<Long> = if (triggerBuild) {
                     try {
-                        gitHubApi.listWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
+                        gitHubApi.listNovaWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
                             .map { it.id }.toSet()
                     } catch (_: Exception) {
                         emptySet()
@@ -1032,7 +1034,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 // 3. Track the run triggered by the push; avoid duplicate dispatches
                 suspend fun findNewRun(): com.novabuild.app.model.GitHubWorkflowRun? {
                     val runs = try {
-                        gitHubApi.listWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
+                        gitHubApi.listNovaWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
                     } catch (_: Exception) {
                         emptyList()
                     }
@@ -1040,7 +1042,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         ?: runs.firstOrNull { it.id !in preExistingRunIds && it.status != "completed" }
                 }
                 var latestRun: com.novabuild.app.model.GitHubWorkflowRun? = null
-                repeat(8) {
+                repeat(14) {
                     if (latestRun == null) {
                         delay(1500)
                         latestRun = findNewRun()

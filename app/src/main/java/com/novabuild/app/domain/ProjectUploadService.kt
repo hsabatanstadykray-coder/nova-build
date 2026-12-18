@@ -21,7 +21,11 @@ object ProjectUploadService {
     ) = withContext(Dispatchers.IO) {
         val allEntries = files.toMutableList()
         if (!workflowYaml.isNullOrBlank()) {
-            allEntries.removeAll { it.relativePath == ".github/workflows/nova-build.yml" }
+            // Skip the project's own GitHub workflows so they cannot trigger extra/failing CI runs;
+            // Nova Build uploads and controls its own workflow file below.
+            allEntries.removeAll {
+                it.relativePath.startsWith(".github/workflows/", ignoreCase = true)
+            }
             allEntries.add(
                 FileUploadEntry(
                     relativePath = ".github/workflows/nova-build.yml",

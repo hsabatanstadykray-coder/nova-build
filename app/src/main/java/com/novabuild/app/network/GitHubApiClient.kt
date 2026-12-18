@@ -592,7 +592,7 @@ class GitHubApiClient {
         branch: String? = null
     ): List<GitHubWorkflowRun> {
         val query = buildString {
-            append("?per_page=15")
+            append("?per_page=30")
             if (!branch.isNullOrBlank()) append("&branch=${encodeSegment(branch)}")
         }
         return HttpClientProvider.executeWithRetry(
@@ -602,6 +602,50 @@ class GitHubApiClient {
             val arr = JSONObject(body).optJSONArray("workflow_runs") ?: JSONArray()
             List(arr.length()) { i -> parseWorkflowRun(arr.getJSONObject(i)) }
         }
+    }
+
+    /**
+     * Lists runs of the Nova Build workflow only, so other workflows that may
+     * exist in an imported project cannot be mistaken for the build run.
+     */
+    suspend fun listNovaWorkflowRuns(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String? = null,
+        workflowFile: String = "nova-build.yml"
+    ): List<GitHubWorkflowRun> {
+        val query = buildString {
+            append("?per_page=30")
+            if (!branch.isNullOrBlank()) append("&branch=${encodeSegment(branch)}")
+        }
+        try {
+            val runs = HttpClientProvider.executeWithRetry(
+                isIdempotent = true,
+                requestBuilder = {
+                    val file = workflowFile.substringAfterLast('/')
+                    baseRequest("$BASE_URL/repos/$owner/$repo/actions/workflows/${encodeSegment(file)}/runs$query", token)
+                        .get().build()
+                }
+            ) { _, body ->
+                val arr = JSONObject(body).optJSONArray("workflow_runs") ?: JSONArray()
+                List(arr.length()) { i -> parseWorkflowRun(arr.getJSONObject(i)) }
+            }
+            if (runs.isNotEmpty()) return runs
+        } catch (e: ApiException) {
+            if (e.isAuthError || e.isPermissionError) throw e
+        } catch (_: Exception) {
+        }
+        val all = try {
+            listWorkflowRuns(token, owner, repo, branch)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val file = workflowFile.substringAfterLast('/')
+        val filtered = all.filter { run ->
+            run.workflowPath.isBlank() || run.workflowPath.substringAfterLast('/').equals(file, ignoreCase = true)
+        }
+        return filtered.ifEmpty { all }
     }
 
     suspend fun getWorkflowRun(token: String, owner: String, repo: String, runId: Long): GitHubWorkflowRun =
@@ -889,7 +933,8 @@ class GitHubApiClient {
         htmlUrl = obj.optString("html_url"),
         createdAt = obj.optString("created_at"),
         updatedAt = obj.optString("updated_at"),
-        headBranch = obj.optString("head_branch")
+        headBranch = obj.optString("head_branch"),
+        workflowPath = obj.optString("path").takeIf { it != "null" }.orEmpty()
     )
 
     private fun parseRelease(obj: JSONObject): GitHubRelease {

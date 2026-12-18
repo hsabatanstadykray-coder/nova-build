@@ -261,7 +261,8 @@ data class GitHubWorkflowRun(
     val htmlUrl: String,
     val createdAt: String,
     val updatedAt: String,
-    val headBranch: String
+    val headBranch: String,
+    val workflowPath: String = ""
 )
 
 data class GitHubJobStep(
