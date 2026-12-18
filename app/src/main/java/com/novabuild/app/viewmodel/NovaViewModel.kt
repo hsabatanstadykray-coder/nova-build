@@ -362,13 +362,19 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             }
             _gitHubLoading.value = true
             try {
-                val created = gitHubApi.createRepository(token, name, description, isPrivate, autoInit = true)
+                val created = gitHubApi.createRepositoryUnique(
+                    token = token,
+                    desiredName = name,
+                    description = description,
+                    isPrivate = isPrivate,
+                    existingNames = _repos.value.map { it.name }.toSet()
+                )
                 _repos.value = listOf(created) + _repos.value
                 _selectedRepo.value = created
                 onCreated(created)
                 showDialog(NovaDialogState("Repository Created", created.fullName, DialogKind.SUCCESS))
             } catch (e: Exception) {
-                showDialog(NovaDialogState("Create Repo Failed", e.message ?: "Error", DialogKind.ERROR))
+                showDialog(NovaDialogState("Create Repo Failed", repoCreationError(e), DialogKind.ERROR))
             } finally {
                 _gitHubLoading.value = false
             }
@@ -602,6 +608,20 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun repoCreationError(e: Exception): String {
+        val base = e.message ?: "Repository creation failed"
+        val lower = base.lowercase()
+        return when {
+            lower.contains("resource not accessible") || lower.contains("insufficient") || lower.contains("403") ->
+                "$base\n\nالصلاحيات غير كافية لإنشاء مستودع. استخدم Classic Token بصلاحية repo، أو Fine-grained Token بصلاحية Administration (Read and write) وContents (Read and write)."
+            lower.contains("already exists") ->
+                "$base\n\nاسم المستودع مستخدم بالفعل؛ سيتم إنشاء اسم جديد تلقائياً عند إعادة المحاولة."
+            lower.contains("401") || lower.contains("bad credentials") ->
+                "$base\n\nالتوكن غير صالح أو منتهي الصلاحية. أعد ربط GitHub."
+            else -> base
+        }
+    }
+
     fun startWizardOperation(
         projectName: String,
         description: String,
@@ -628,8 +648,26 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // 1. Resolve target repository
                 val targetRepo: GitHubRepo = if (createNewRepo) {
-                    _uploadProgress.value = UploadProgressState(active = true, statusMessage = "Creating repository $newRepoName...")
-                    gitHubApi.createRepository(token, newRepoName, description, isPrivate, autoInit = true)
+                    val desiredName = newRepoName.ifBlank { projectName.ifBlank { "nova-project" } }
+                    _uploadProgress.value = UploadProgressState(active = true, statusMessage = "Creating a new repository for $desiredName...")
+                    val knownNames = (_repos.value.map { it.name } + localStore.projects.value.map { it.repoName }).toSet()
+                    try {
+                        gitHubApi.createRepositoryUnique(
+                            token = token,
+                            desiredName = desiredName,
+                            description = description,
+                            isPrivate = isPrivate,
+                            existingNames = knownNames,
+                            onAttempt = { candidate ->
+                                _uploadProgress.value = UploadProgressState(
+                                    active = true,
+                                    statusMessage = "Creating new repository $candidate..."
+                                )
+                            }
+                        )
+                    } catch (e: Exception) {
+                        throw IllegalStateException(repoCreationError(e), e)
+                    }
                 } else if (existingRepo != null) {
                     existingRepo
                 } else if (sourceType == ProjectSourceType.GITHUB_URL) {

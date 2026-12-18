@@ -23,31 +23,51 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "Using preinstalled Android SDK at $SDK"
+          ls "$SDK"
+          SDKMGR="$(find "$SDK/cmdline-tools" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
+      - name: Prepare release signing key
+        env:
+          NOVA_KEYSTORE_BASE64: ${{ secrets.NOVA_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$NOVA_KEYSTORE_BASE64" ]; then
+            echo "$NOVA_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nova-release.jks"
+            echo "NOVA_KEYSTORE_FILE=$RUNNER_TEMP/nova-release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release APK
+        env:
+          NOVA_KEYSTORE_PASSWORD: ${{ secrets.NOVA_KEYSTORE_PASSWORD }}
+          NOVA_KEY_ALIAS: ${{ secrets.NOVA_KEY_ALIAS }}
+          NOVA_KEY_PASSWORD: ${{ secrets.NOVA_KEY_PASSWORD }}
         run: ./gradlew --no-daemon :app:assembleRelease
 
       - name: Prepare release artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.1.apk
-          cp dist/NovaBuild-1.0.1.apk dist/NovaBuild.apk
-          (cd dist && sha256sum NovaBuild-1.0.1.apk NovaBuild.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/release/app-release.apk dist/NovaBuild-1.0.2.apk
+          cp dist/NovaBuild-1.0.2.apk dist/NovaBuild.apk
+          (cd dist && sha256sum NovaBuild-1.0.2.apk NovaBuild.apk > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Verify APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.1.apk
-          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.1.apk | head -12
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/NovaBuild-1.0.2.apk
+          "$BUILD_TOOLS/aapt" dump badging dist/NovaBuild-1.0.2.apk | head -12
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -60,15 +80,16 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: Nova Build v1.0.1
+          tag_name: v1.0.2
+          name: Nova Build v1.0.2
           make_latest: true
           body: |
-            ## Nova Build v1.0.1
-            - تفعيل الإخفاء التلقائي لأزرار الهاتف السفلية (Immersive Sticky Navigation) مع ظهورها عند السحب من الأسفل.
-            - إضافة هوامش آمنة لأزرار المعالج وشاشات البناء حتى لا تختفي خلف أزرار النظام.
-            - توحيد مخزن البيانات (LocalDataStore Singleton) والتحديث الحي لمتابعة حالة GitHub Actions مباشرة.
+            ## Nova Build v1.0.2
+            - إنشاء مستودع جديد باسم فريد تلقائياً لكل عملية رفع مشروع (بدون تعارض مع المستودعات السابقة).
+            - عرض رسالة الخطأ الحقيقية من GitHub مع توضيح الصلاحيات المطلوبة عند فشل إنشاء المستودع.
+            - إصلاح Workflow البناء: استخدام Android SDK المثبت مسبقاً على خادم GitHub بدلاً من خطوة setup-android التي كانت تفشل.
+            - تحسين Workflows الخاصة بـ Android Native وReact Native وCapacitor وإضافة توقيع إصدار ثابت للتطبيق.
           files: |
-            dist/NovaBuild-1.0.1.apk
+            dist/NovaBuild-1.0.2.apk
             dist/NovaBuild.apk
             dist/SHA256SUMS.txt

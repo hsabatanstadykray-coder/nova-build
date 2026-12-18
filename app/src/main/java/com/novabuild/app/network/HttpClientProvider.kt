@@ -68,7 +68,21 @@ object HttpClientProvider {
     fun extractErrorMessage(code: Int, body: String): String {
         val parsed = try {
             val obj = JSONObject(body)
-            obj.optString("message").ifBlank { obj.optString("error") }
+            val main = obj.optString("message").ifBlank { obj.optString("error") }
+            val details = mutableListOf<String>()
+            val errors = obj.optJSONArray("errors")
+            if (errors != null) {
+                for (i in 0 until errors.length()) {
+                    val item = errors.optJSONObject(i) ?: continue
+                    val field = item.optString("field")
+                    val msg = item.optString("message").ifBlank { item.optString("code") }
+                    if (msg.isNotBlank()) {
+                        details.add(if (field.isNotBlank()) "$field: $msg" else msg)
+                    }
+                }
+            }
+            if (main.isNotBlank() && details.isNotEmpty()) "$main (${details.joinToString("; ")})"
+            else main.ifBlank { details.joinToString("; ") }
         } catch (_: Exception) {
             ""
         }

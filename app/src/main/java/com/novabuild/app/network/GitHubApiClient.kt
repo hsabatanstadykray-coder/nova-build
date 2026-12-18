@@ -119,6 +119,55 @@ class GitHubApiClient {
         }
     }
 
+    fun sanitizeRepoName(raw: String): String {
+        val cleaned = raw.trim().lowercase()
+            .replace(Regex("[^a-z0-9._-]+"), "-")
+            .replace(Regex("-{2,}"), "-")
+            .trim('-', '.', '_')
+            .take(90)
+        return cleaned.ifBlank { "nova-project" }
+    }
+
+    /**
+     * Always creates a brand-new repository with a unique name.
+     * If the desired name is already taken (or taken concurrently), it retries
+     * with -2, -3, ... suffixes so each project upload gets its own repository.
+     */
+    suspend fun createRepositoryUnique(
+        token: String,
+        desiredName: String,
+        description: String,
+        isPrivate: Boolean,
+        existingNames: Set<String> = emptySet(),
+        onAttempt: (String) -> Unit = {}
+    ): GitHubRepo {
+        val base = sanitizeRepoName(desiredName)
+        val lowerExisting = existingNames.map { it.lowercase() }.toMutableSet()
+        var lastError: Exception? = null
+        for (index in 1..60) {
+            val suffix = if (index == 1) "" else "-$index"
+            val candidate = (base.take(90 - suffix.length) + suffix).trim('-', '.', '_').ifBlank { "nova-project$suffix" }
+            if (candidate.lowercase() in lowerExisting) continue
+            onAttempt(candidate)
+            try {
+                return createRepository(token, candidate, description, isPrivate, autoInit = true)
+            } catch (e: ApiException) {
+                lastError = e
+                val msg = e.message.lowercase()
+                val nameConflict = e.statusCode == 422 && (
+                    msg.contains("already exists") || msg.contains("creation failed") ||
+                    msg.contains("name") || msg.contains("validation failed")
+                )
+                if (nameConflict) {
+                    lowerExisting.add(candidate.lowercase())
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastError ?: IllegalStateException("Could not find a unique repository name")
+    }
+
     suspend fun deleteRepository(token: String, owner: String, repo: String) {
         HttpClientProvider.executeWithRetry(
             isIdempotent = false,

@@ -25,6 +25,25 @@ object WorkflowGenerator {
         }
     }
 
+    private fun StringBuilder.appendAndroidSdkSetup() {
+        // ubuntu-latest runners already ship with the Android SDK. Avoid the
+        // third-party setup-android action (it can fail on newer runner images)
+        // and simply configure + accept licenses using the preinstalled SDK.
+        appendLine("      - name: Set up Android SDK")
+        appendLine("        run: |")
+        appendLine("          SDK=\"${'$'}{ANDROID_HOME:-${'$'}{ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}\"")
+        appendLine("          if [ ! -d \"${'$'}SDK\" ]; then echo \"Android SDK not found at ${'$'}SDK\"; exit 1; fi")
+        appendLine("          echo \"ANDROID_HOME=${'$'}SDK\" >> \"${'$'}GITHUB_ENV\"")
+        appendLine("          echo \"ANDROID_SDK_ROOT=${'$'}SDK\" >> \"${'$'}GITHUB_ENV\"")
+        appendLine("          echo \"Using preinstalled Android SDK at ${'$'}SDK\"")
+        appendLine("          ls \"${'$'}SDK\"")
+        appendLine("          SDKMGR=\"${'$'}(find \"${'$'}SDK/cmdline-tools\" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)${'$'}\"")
+        appendLine("          if [ -n \"${'$'}SDKMGR\" ]; then")
+        appendLine("            yes | \"${'$'}SDKMGR\" --licenses > /dev/null 2>&1 || true")
+        appendLine("          fi")
+        appendLine()
+    }
+
     private fun flutterWorkflow(
         appName: String,
         branch: String,
@@ -127,11 +146,11 @@ object WorkflowGenerator {
             appendLine("          distribution: temurin")
             appendLine("          java-version: '${settings.jdkVersion}'")
             appendLine()
-            appendLine("      - name: Set up Android SDK")
-            appendLine("        uses: android-actions/setup-android@v3")
-            appendLine()
+            appendAndroidSdkSetup()
             appendLine("      - name: Set up Gradle")
             appendLine("        uses: gradle/actions/setup-gradle@v4")
+            appendLine("        with:")
+            appendLine("          gradle-version: '8.9'")
             appendLine()
             appendLine("      - name: Build APK with Gradle")
             appendLine("        run: |")
@@ -207,9 +226,7 @@ object WorkflowGenerator {
         appendLine("          distribution: temurin")
         appendLine("          java-version: '${settings.jdkVersion}'")
         appendLine()
-        appendLine("      - name: Set up Android SDK")
-        appendLine("        uses: android-actions/setup-android@v3")
-        appendLine()
+        appendAndroidSdkSetup()
         appendLine("      - name: Build Android APK")
         appendLine("        run: |")
         appendLine("          cd android")
@@ -281,9 +298,7 @@ object WorkflowGenerator {
         appendLine("          distribution: temurin")
         appendLine("          java-version: '${settings.jdkVersion}'")
         appendLine()
-        appendLine("      - name: Set up Android SDK")
-        appendLine("        uses: android-actions/setup-android@v3")
-        appendLine()
+        appendAndroidSdkSetup()
         appendLine("      - name: Build Android APK")
         appendLine("        run: |")
         appendLine("          cd android")
