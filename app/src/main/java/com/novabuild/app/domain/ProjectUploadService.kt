@@ -45,7 +45,11 @@ object ProjectUploadService {
             )
         )
 
-        val (headSha, baseTreeSha) = api.ensureBranchExists(token, owner, repo, branch)
+        val (headSha, baseTreeSha) = try {
+            api.ensureBranchExists(token, owner, repo, branch)
+        } catch (e: Exception) {
+            throw IllegalStateException("Prepare branch '$branch' failed: ${e.message}", e)
+        }
 
         val treeItems = mutableListOf<Triple<String, String, String>>()
         val fileErrors = mutableListOf<String>()
@@ -74,7 +78,7 @@ object ProjectUploadService {
                 uploadedBytes += entry.size
             } catch (e: Exception) {
                 fileErrors.add("${entry.relativePath}: ${e.message}")
-                throw e
+                throw IllegalStateException("Upload failed for ${entry.relativePath}: ${e.message}", e)
             }
         }
 
@@ -91,9 +95,21 @@ object ProjectUploadService {
             )
         )
 
-        val newTreeSha = api.createTree(token, owner, repo, baseTreeSha, treeItems)
-        val newCommitSha = api.createCommit(token, owner, repo, commitMessage, newTreeSha, headSha)
-        api.updateBranchRef(token, owner, repo, branch, newCommitSha)
+        val newTreeSha = try {
+            api.createTree(token, owner, repo, baseTreeSha, treeItems)
+        } catch (e: Exception) {
+            throw IllegalStateException("Create Git Tree failed: ${e.message}", e)
+        }
+        val newCommitSha = try {
+            api.createCommit(token, owner, repo, commitMessage, newTreeSha, headSha)
+        } catch (e: Exception) {
+            throw IllegalStateException("Create Git Commit failed: ${e.message}", e)
+        }
+        try {
+            api.updateBranchRef(token, owner, repo, branch, newCommitSha)
+        } catch (e: Exception) {
+            throw IllegalStateException("Update Branch failed: ${e.message}", e)
+        }
 
         onProgress(
             UploadProgressState(

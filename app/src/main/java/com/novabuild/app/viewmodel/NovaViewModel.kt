@@ -896,6 +896,10 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            var createdNewRepo: GitHubRepo? = null
+            var uploadCompleted = false
+            var insertedProjectId: String? = null
+            var insertedRecordId: String? = null
             try {
                 // 1. Resolve target repository
                 val targetRepo: GitHubRepo = if (createNewRepo) {
@@ -915,7 +919,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                                     statusMessage = "Creating new repository $candidate..."
                                 )
                             }
-                        )
+                        ).also { createdNewRepo = it }
                     } catch (e: Exception) {
                         throw IllegalStateException(repoCreationError(e), e)
                     }
@@ -928,7 +932,9 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     throw IllegalStateException("No target repository specified")
                 }
 
+                val resolvedBranch = branch.ifBlank { targetRepo.defaultBranch.ifBlank { "main" } }
                 val projectId = UUID.randomUUID().toString()
+                insertedProjectId = projectId
                 val project = ProjectItem(
                     id = projectId,
                     name = projectName.ifBlank { targetRepo.name },
@@ -938,7 +944,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     sourceUri = sourceUri?.toString().orEmpty(),
                     repoOwner = targetRepo.ownerLogin,
                     repoName = targetRepo.name,
-                    branch = branch.ifBlank { targetRepo.defaultBranch },
+                    branch = resolvedBranch,
                     isPrivate = targetRepo.isPrivate
                 )
                 localStore.upsertProject(project)
@@ -959,6 +965,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     isPrivateRepo = targetRepo.isPrivate
                 )
                 localStore.upsertRecord(record)
+                insertedRecordId = record.id
 
                 val preExistingRunIds: Set<Long> = if (triggerBuild) {
                     try {
@@ -993,7 +1000,8 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         _uploadProgress.value = progress
                     }
                 } else if (triggerBuild) {
-                    // Existing repo or GitHub URL: commit/update workflow file
+                    // Existing repo or GitHub URL: make sure branch/empty repo is initialized, then commit workflow
+                    gitHubApi.ensureBranchExists(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
                     gitHubApi.upsertFileContent(
                         token = token,
                         owner = targetRepo.ownerLogin,
@@ -1004,6 +1012,7 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                         branch = project.branch
                     )
                 }
+                uploadCompleted = true
 
                 _uploadProgress.value = UploadProgressState(active = false)
 
@@ -1091,10 +1100,51 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 onNavigateToBuildProgress(record.id)
             } catch (e: Exception) {
                 _uploadProgress.value = UploadProgressState(active = false)
+                // Roll back newly-created empty repo if the initial upload never completed
+                if (createdNewRepo != null && !uploadCompleted) {
+                    val token = prefs.getGitHubToken()
+                    if (token.isNotBlank()) {
+                        try {
+                            gitHubApi.deleteRepository(token, createdNewRepo!!.ownerLogin, createdNewRepo!!.name)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                insertedRecordId?.let { rid ->
+                    val existing = localStore.records.value.firstOrNull { it.id == rid }
+                    if (existing != null && existing.status == OperationStatus.IN_PROGRESS) {
+                        val failed = existing.copy(
+                            status = OperationStatus.FAILED,
+                            errorMessage = e.message ?: "Unexpected error",
+                            finishedAt = System.currentTimeMillis(),
+                            stages = existing.stages.map {
+                                when (it.status) {
+                                    StageStatus.RUNNING -> it.copy(status = StageStatus.FAILED)
+                                    StageStatus.PENDING -> it.copy(status = StageStatus.PENDING)
+                                    else -> it
+                                }
+                            }
+                        )
+                        localStore.upsertRecord(failed)
+                        insertedProjectId?.let { pid ->
+                            localStore.projects.value.firstOrNull { it.id == pid }?.let { proj ->
+                                localStore.upsertProject(proj.copy(lastBuildStatus = OperationStatus.FAILED, lastBuildAt = System.currentTimeMillis()))
+                            }
+                        }
+                    }
+                }
+                val rawMessage = e.message ?: "Unexpected error"
+                val friendly = when {
+                    rawMessage.contains("Object does not exist", ignoreCase = true) ->
+                        "$rawMessage\n\nتعذر العثور على فرع المستودع أو Git Object المطلوب. تم تحديث آلية تهيئة المستودع الجديد؛ أعد المحاولة مرة أخرى."
+                    rawMessage.contains("Git Repository is empty", ignoreCase = true) ->
+                        "$rawMessage\n\nالمستودع فارغ؛ أعد المحاولة وسيتم تهيئته تلقائياً."
+                    else -> rawMessage
+                }
                 showDialog(
                     NovaDialogState(
                         title = "Operation Failed",
-                        message = e.message ?: "Unexpected error",
+                        message = friendly,
                         kind = DialogKind.ERROR
                     )
                 )

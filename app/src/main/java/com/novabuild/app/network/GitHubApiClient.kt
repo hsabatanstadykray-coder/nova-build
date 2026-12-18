@@ -150,7 +150,7 @@ class GitHubApiClient {
             if (candidate.lowercase() in lowerExisting) continue
             onAttempt(candidate)
             try {
-                return createRepository(token, candidate, description, isPrivate, autoInit = true)
+                return createRepository(token, candidate, description, isPrivate, autoInit = false)
             } catch (e: ApiException) {
                 lastError = e
                 val msg = e.message.lowercase()
@@ -345,42 +345,116 @@ class GitHubApiClient {
     }
 
     suspend fun ensureBranchExists(token: String, owner: String, repo: String, branch: String): Pair<String, String> {
-        return try {
-            val headSha = getBranchHeadSha(token, owner, repo, branch)
+        val cleanBranch = branch.trim().ifBlank { "main" }
+        var lastError: ApiException? = null
+        // Fast path: branch already exists
+        try {
+            val headSha = getBranchHeadSha(token, owner, repo, cleanBranch)
             val treeSha = getCommitTreeSha(token, owner, repo, headSha)
-            headSha to treeSha
+            return headSha to treeSha
         } catch (e: ApiException) {
-            if (e.statusCode == 404 || e.statusCode == 409) {
-                // Empty repo or missing branch: try reading default branch or initialize README
-                val branches = try {
-                    listBranches(token, owner, repo)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                if (branches.isNotEmpty()) {
-                    val baseSha = branches.first().commitSha
-                    createBranch(token, owner, repo, branch, baseSha)
-                    val treeSha = getCommitTreeSha(token, owner, repo, baseSha)
-                    baseSha to treeSha
-                } else {
-                    upsertFileContent(
-                        token = token,
-                        owner = owner,
-                        repo = repo,
-                        path = "README.md",
-                        bytes = "# $repo\n\nInitialized by Nova Build.\n".toByteArray(Charsets.UTF_8),
-                        message = "chore: initialize repository",
-                        branch = branch,
-                        existingSha = null
-                    )
-                    val headSha = getBranchHeadSha(token, owner, repo, branch)
-                    val treeSha = getCommitTreeSha(token, owner, repo, headSha)
-                    headSha to treeSha
-                }
-            } else {
-                throw e
-            }
+            if (e.statusCode !in listOf(404, 409, 422)) throw e
+            lastError = e
         }
+
+        // Branch may not exist yet (new/empty repo or different default branch)
+        val branches = try {
+            listBranches(token, owner, repo)
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val existingTarget = branches.firstOrNull { it.name.equals(cleanBranch, ignoreCase = true) }
+        if (existingTarget != null) {
+            val headSha = try {
+                getBranchHeadSha(token, owner, repo, cleanBranch)
+            } catch (_: Exception) {
+                existingTarget.commitSha
+            }
+            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
+            return headSha to treeSha
+        }
+
+        val baseBranch = branches.firstOrNull()
+        if (baseBranch != null) {
+            try {
+                createBranch(token, owner, repo, cleanBranch, baseBranch.commitSha)
+            } catch (e: ApiException) {
+                // 422: ref already exists (race) -> reuse it
+                if (e.statusCode != 422) throw e
+            }
+            val headSha = try {
+                getBranchHeadSha(token, owner, repo, cleanBranch)
+            } catch (_: Exception) {
+                baseBranch.commitSha
+            }
+            val treeSha = getCommitTreeSha(token, owner, repo, headSha)
+            return headSha to treeSha
+        }
+
+        // Completely empty repository: initialize it with a deterministic first commit via Git Data API.
+        // (Contents API PUT with a branch can fail with "Object does not exist" on empty repos.)
+        val readmeBytes = "# $repo\n\nInitialized by Nova Build.\n".toByteArray(Charsets.UTF_8)
+        val blobSha = createBlob(token, owner, repo, readmeBytes)
+        val treeItems = listOf(Triple("README.md", "100644", blobSha))
+        val treeSha = createTree(token, owner, repo, null, treeItems)
+        val commitSha = createCommit(
+            token = token,
+            owner = owner,
+            repo = repo,
+            message = "chore: initialize repository",
+            treeSha = treeSha,
+            parentSha = null
+        )
+        try {
+            createRef(token, owner, repo, cleanBranch, commitSha)
+        } catch (e: ApiException) {
+            if (e.statusCode == 422) {
+                // Ref appeared concurrently (e.g. auto init finished): use the real head if available
+                try {
+                    val headSha = getBranchHeadSha(token, owner, repo, cleanBranch)
+                    val realTree = getCommitTreeSha(token, owner, repo, headSha)
+                    return headSha to realTree
+                } catch (_: Exception) {
+                    throw lastError ?: e
+                }
+            }
+            throw e
+        }
+        // Best-effort: make sure the default branch points to the initialized branch
+        try {
+            updateDefaultBranch(token, owner, repo, cleanBranch)
+        } catch (_: Exception) {
+        }
+        return commitSha to treeSha
+    }
+
+    suspend fun createRef(token: String, owner: String, repo: String, branch: String, sha: String) {
+        val clean = branch.trim().ifBlank { "main" }
+        val payload = JSONObject().apply {
+            put("ref", "refs/heads/$clean")
+            put("sha", sha)
+        }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo/git/refs", token)
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
+    }
+
+    private suspend fun updateDefaultBranch(token: String, owner: String, repo: String, branch: String) {
+        val payload = JSONObject().apply { put("default_branch", branch) }.toString()
+        HttpClientProvider.executeWithRetry(
+            isIdempotent = false,
+            requestBuilder = {
+                baseRequest("$BASE_URL/repos/$owner/$repo", token)
+                    .patch(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        ) { _, _ -> Unit }
     }
 
     private suspend fun getBranchHeadSha(token: String, owner: String, repo: String, branch: String): String =
@@ -455,12 +529,14 @@ class GitHubApiClient {
         repo: String,
         message: String,
         treeSha: String,
-        parentSha: String
+        parentSha: String?
     ): String {
         val payload = JSONObject().apply {
             put("message", message)
             put("tree", treeSha)
-            put("parents", JSONArray(listOf(parentSha)))
+            if (!parentSha.isNullOrBlank()) {
+                put("parents", JSONArray(listOf(parentSha)))
+            }
         }.toString()
         return HttpClientProvider.executeWithRetry(
             isIdempotent = false,
@@ -788,7 +864,7 @@ class GitHubApiClient {
         ownerLogin = obj.optJSONObject("owner")?.optString("login").orEmpty(),
         description = obj.optString("description").takeIf { it != "null" }.orEmpty(),
         isPrivate = obj.optBoolean("private", false),
-        defaultBranch = obj.optString("default_branch", "main"),
+        defaultBranch = obj.optString("default_branch").takeIf { it.isNotBlank() && it != "null" } ?: "main",
         updatedAt = obj.optString("updated_at"),
         htmlUrl = obj.optString("html_url"),
         language = obj.optString("language").takeIf { it != "null" }.orEmpty(),
