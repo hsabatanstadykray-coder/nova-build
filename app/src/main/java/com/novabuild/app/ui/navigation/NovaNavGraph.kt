@@ -19,13 +19,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.novabuild.app.i18n.LocalStrings
 import com.novabuild.app.model.BuildRecord
 import com.novabuild.app.model.GitHubRepo
 import com.novabuild.app.model.OperationStatus
 import com.novabuild.app.model.OperationType
 import com.novabuild.app.ui.components.BottomNavTab
+import com.novabuild.app.ui.components.DialogKind
 import com.novabuild.app.ui.components.NovaBackground
 import com.novabuild.app.ui.components.NovaBottomBar
+import com.novabuild.app.ui.components.NovaDialogState
 import com.novabuild.app.ui.components.NovaMessageDialog
 import com.novabuild.app.ui.components.UploadProgressDialog
 import com.novabuild.app.ui.screens.AboutScreen
@@ -75,6 +78,7 @@ object Routes {
 @Composable
 fun NovaNavRoot(viewModel: NovaViewModel) {
     val navController = rememberNavController()
+    val strings = LocalStrings.current
 
     val language by viewModel.language.collectAsState()
     val themeSettings by viewModel.themeSettings.collectAsState()
@@ -185,7 +189,22 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                         onOpenTools = { navController.navigate(Routes.TOOLS) },
                         onOpenThemeCustomizer = { navController.navigate(Routes.THEME_CUSTOMIZER) },
                         onOpenNotifications = { navController.navigate(Routes.NOTIFICATIONS) },
-                        onOpenRecord = { openRecordScreen(it) }
+                        onOpenRecord = { openRecordScreen(it) },
+                        onClearRecentBuilds = {
+                            if (records.isNotEmpty()) {
+                                viewModel.showDialog(
+                                    NovaDialogState(
+                                        title = strings.clearHistory,
+                                        message = strings.clearHistoryConfirm,
+                                        kind = DialogKind.WARNING,
+                                        confirmLabel = strings.delete,
+                                        cancelLabel = strings.cancel,
+                                        isDestructive = true,
+                                        onConfirm = { viewModel.clearBuildHistory() }
+                                    )
+                                )
+                            }
+                        }
                     )
                 }
 
@@ -474,7 +493,22 @@ fun NovaNavRoot(viewModel: NovaViewModel) {
                         onBack = { navController.popBackStack() },
                         onOpenRecord = { openRecordScreen(it) },
                         onDownloadApk = { viewModel.downloadBuildApk(it) },
-                        onDeleteRecord = { viewModel.localStore.deleteRecord(it) }
+                        onDeleteRecord = { viewModel.deleteBuildRecord(it) },
+                        onClearHistory = {
+                            if (records.isNotEmpty()) {
+                                viewModel.showDialog(
+                                    NovaDialogState(
+                                        title = strings.clearHistory,
+                                        message = strings.clearHistoryConfirm,
+                                        kind = DialogKind.WARNING,
+                                        confirmLabel = strings.delete,
+                                        cancelLabel = strings.cancel,
+                                        isDestructive = true,
+                                        onConfirm = { viewModel.clearBuildHistory() }
+                                    )
+                                )
+                            }
+                        }
                     )
                 }
 

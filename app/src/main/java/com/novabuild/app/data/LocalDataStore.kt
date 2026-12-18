@@ -93,6 +93,13 @@ class LocalDataStore private constructor(context: Context) {
         }
     }
 
+    fun clearRecords() {
+        synchronized(lock) {
+            _records.value = emptyList()
+            writeAtomic(recordsFile, "[]")
+        }
+    }
+
     fun addNotification(notification: AppNotification) {
         synchronized(lock) {
             val updated = (listOf(notification) + _notifications.value).take(100)

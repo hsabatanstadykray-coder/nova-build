@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkManager
 import com.novabuild.app.data.LocalDataStore
 import com.novabuild.app.data.PreferencesStore
 import com.novabuild.app.domain.BuildMonitorWorker
@@ -186,50 +187,89 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             val token = prefs.getGitHubToken()
             if (token.isBlank()) return@launch
             try {
-                var runId = rec.runId
+                var current = rec
+                var runId = current.runId
                 if (runId == 0L) {
-                    val runs = gitHubApi.listWorkflowRuns(token, owner, repo, rec.branch)
+                    val runs = gitHubApi.listWorkflowRuns(token, owner, repo, current.branch)
                         .ifEmpty { gitHubApi.listWorkflowRuns(token, owner, repo, null) }
                     val matched = runs.firstOrNull { it.status != "completed" } ?: runs.firstOrNull()
                     if (matched != null) {
                         runId = matched.id
-                        localStore.upsertRecord(
-                            rec.copy(runId = matched.id, runNumber = matched.runNumber, actionsUrl = matched.htmlUrl)
+                        current = current.copy(runId = matched.id, runNumber = matched.runNumber, actionsUrl = matched.htmlUrl)
+                        localStore.upsertRecord(current)
+                    }
+                }
+                if (runId == 0L) return@launch
+
+                val run = gitHubApi.getWorkflowRun(token, owner, repo, runId)
+                val jobs = gitHubApi.listRunJobs(token, owner, repo, runId)
+                val steps = jobs.firstOrNull()?.steps.orEmpty()
+                val updatedStages = BuildMonitorWorker.mapStepsToStages(current.stages, run.status, run.conclusion, steps)
+                val completedCount = updatedStages.count { it.status == StageStatus.COMPLETED }
+                val progress = ((completedCount * 100) / updatedStages.size.coerceAtLeast(1)).coerceIn(30, 99)
+
+                if (run.status == "completed" && run.conclusion == "success") {
+                    val artifacts = gitHubApi.listRunArtifacts(token, owner, repo, runId).filter { !it.expired }
+                    val releases = try { gitHubApi.listReleases(token, owner, repo) } catch (_: Exception) { emptyList() }
+                    val apkRelease = releases.firstOrNull { rel -> rel.assets.any { it.name.endsWith(".apk", true) } }
+                    val apkAsset = apkRelease?.assets?.firstOrNull { it.name.endsWith(".apk", true) }
+                    val apkArtifact = artifacts.firstOrNull { it.name.contains("apk", true) } ?: artifacts.firstOrNull()
+                    if (apkAsset != null || apkArtifact != null) {
+                        val finalRecord = current.copy(
+                            status = OperationStatus.SUCCESS,
+                            runId = run.id,
+                            runNumber = run.runNumber,
+                            actionsUrl = run.htmlUrl,
+                            releaseUrl = apkRelease?.htmlUrl.orEmpty(),
+                            apkDownloadUrl = apkAsset?.browserDownloadUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                            apkApiDownloadUrl = apkAsset?.apiUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
+                            apkFileName = apkAsset?.name ?: "${apkArtifact?.name ?: current.projectName}.apk",
+                            apkSizeBytes = apkAsset?.size ?: apkArtifact?.sizeInBytes ?: 0L,
+                            apkVersion = apkRelease?.tagName.orEmpty(),
+                            apkSourceLabel = if (apkAsset != null) "GitHub Release" else "GitHub Actions Artifact",
+                            progressPercent = 100,
+                            finishedAt = System.currentTimeMillis(),
+                            stages = current.stages.map { it.copy(status = StageStatus.COMPLETED) }
                         )
+                        localStore.upsertRecord(finalRecord)
+                        updateProjectFromRecord(finalRecord)
+                        return@launch
                     }
                 }
-                if (runId != 0L) {
-                    val run = gitHubApi.getWorkflowRun(token, owner, repo, runId)
-                    if (run.status == "completed" && run.conclusion == "success") {
-                        val artifacts = gitHubApi.listRunArtifacts(token, owner, repo, runId).filter { !it.expired }
-                        val releases = try { gitHubApi.listReleases(token, owner, repo) } catch (_: Exception) { emptyList() }
-                        val apkRelease = releases.firstOrNull { rel -> rel.assets.any { it.name.endsWith(".apk", true) } }
-                        val apkAsset = apkRelease?.assets?.firstOrNull { it.name.endsWith(".apk", true) }
-                        val apkArtifact = artifacts.firstOrNull { it.name.contains("apk", true) } ?: artifacts.firstOrNull()
-                        if (apkAsset != null || apkArtifact != null) {
-                            localStore.upsertRecord(
-                                rec.copy(
-                                    status = OperationStatus.SUCCESS,
-                                    runId = run.id,
-                                    runNumber = run.runNumber,
-                                    actionsUrl = run.htmlUrl,
-                                    releaseUrl = apkRelease?.htmlUrl.orEmpty(),
-                                    apkDownloadUrl = apkAsset?.browserDownloadUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
-                                    apkApiDownloadUrl = apkAsset?.apiUrl ?: apkArtifact?.archiveDownloadUrl.orEmpty(),
-                                    apkFileName = apkAsset?.name ?: "${apkArtifact?.name ?: rec.projectName}.apk",
-                                    apkSizeBytes = apkAsset?.size ?: apkArtifact?.sizeInBytes ?: 0L,
-                                    apkVersion = apkRelease?.tagName.orEmpty(),
-                                    apkSourceLabel = if (apkAsset != null) "GitHub Release" else "GitHub Actions Artifact",
-                                    progressPercent = 100,
-                                    finishedAt = System.currentTimeMillis(),
-                                    stages = rec.stages.map { it.copy(status = StageStatus.COMPLETED) }
-                                )
-                            )
-                            return@launch
+
+                if (run.status == "completed" && run.conclusion != "success") {
+                    val failedStep = steps.firstOrNull { it.conclusion == "failure" }?.name
+                    val jobId = jobs.firstOrNull()?.id ?: 0L
+                    val logs = if (jobId != 0L) gitHubApi.getJobLogsTail(token, owner, repo, jobId) else ""
+                    val errMsg = buildString {
+                        append("GitHub Actions conclusion: ${run.conclusion}")
+                        if (!failedStep.isNullOrBlank()) append(" (Failed step: $failedStep)")
+                    }
+                    val failedRecord = current.copy(
+                        status = OperationStatus.FAILED,
+                        runId = run.id,
+                        runNumber = run.runNumber,
+                        actionsUrl = run.htmlUrl,
+                        errorMessage = errMsg,
+                        logsExcerpt = logs,
+                        finishedAt = System.currentTimeMillis(),
+                        stages = updatedStages.map {
+                            if (it.status == StageStatus.RUNNING) it.copy(status = StageStatus.FAILED) else it
                         }
-                    }
+                    )
+                    localStore.upsertRecord(failedRecord)
+                    updateProjectFromRecord(failedRecord)
+                    return@launch
                 }
-                BuildMonitorWorker.enqueue(appContext, rec.id, owner, repo, rec.branch)
+
+                current = current.copy(
+                    runId = run.id,
+                    runNumber = run.runNumber,
+                    actionsUrl = run.htmlUrl,
+                    progressPercent = progress,
+                    stages = updatedStages
+                )
+                localStore.upsertRecord(current)
             } catch (e: ApiException) {
                 if (e.isAuthError || e.isPermissionError) {
                     localStore.upsertRecord(
@@ -243,6 +283,32 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun updateProjectFromRecord(record: BuildRecord) {
+        val project = localStore.projects.value.firstOrNull { it.id == record.projectId } ?: return
+        localStore.upsertProject(
+            project.copy(
+                lastBuildStatus = record.status,
+                lastBuildAt = record.finishedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                lastApkUrl = record.apkDownloadUrl.ifBlank { project.lastApkUrl },
+                lastApkSizeBytes = record.apkSizeBytes.takeIf { it > 0 } ?: project.lastApkSizeBytes
+            )
+        )
+    }
+
+    fun deleteBuildRecord(recordId: String) {
+        WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_$recordId")
+        localStore.deleteRecord(recordId)
+        if (_activeRecordId.value == recordId) _activeRecordId.value = null
+    }
+
+    fun clearBuildHistory() {
+        localStore.records.value.forEach { rec ->
+            WorkManager.getInstance(appContext).cancelUniqueWork("nova_build_monitor_${rec.id}")
+        }
+        localStore.clearRecords()
+        _activeRecordId.value = null
     }
 
     // --- GitHub Auth & Repos ---
@@ -709,6 +775,15 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 localStore.upsertRecord(record)
 
+                val preExistingRunIds: Set<Long> = if (triggerBuild) {
+                    try {
+                        gitHubApi.listWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
+                            .map { it.id }.toSet()
+                    } catch (_: Exception) {
+                        emptySet()
+                    }
+                } else emptySet()
+
                 // 2. Upload files if local source
                 val settings = buildSettings.value
                 if (sourceType == ProjectSourceType.FOLDER_SAF || sourceType == ProjectSourceType.ZIP_FILE) {
@@ -760,19 +835,34 @@ class NovaViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 3. Dispatch or track GitHub Actions run
-                delay(1500)
-                val runs = try {
-                    gitHubApi.listWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
-                } catch (_: Exception) {
-                    emptyList()
+                // 3. Track the run triggered by the push; avoid duplicate dispatches
+                suspend fun findNewRun(): com.novabuild.app.model.GitHubWorkflowRun? {
+                    val runs = try {
+                        gitHubApi.listWorkflowRuns(token, targetRepo.ownerLogin, targetRepo.name, project.branch)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    return runs.firstOrNull { it.id !in preExistingRunIds }
+                        ?: runs.firstOrNull { it.id !in preExistingRunIds && it.status != "completed" }
                 }
-                val latestRun = runs.firstOrNull { it.status != "completed" } ?: runs.firstOrNull()
+                var latestRun: com.novabuild.app.model.GitHubWorkflowRun? = null
+                repeat(8) {
+                    if (latestRun == null) {
+                        delay(1500)
+                        latestRun = findNewRun()
+                    }
+                }
                 if (latestRun == null) {
                     try {
                         gitHubApi.dispatchWorkflow(token, targetRepo.ownerLogin, targetRepo.name, "nova-build.yml", project.branch)
                     } catch (_: Exception) {
                         // push trigger might still be queuing
+                    }
+                    repeat(6) {
+                        if (latestRun == null) {
+                            delay(1500)
+                            latestRun = findNewRun()
+                        }
                     }
                 }
 

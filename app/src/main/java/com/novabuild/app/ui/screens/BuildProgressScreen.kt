@@ -68,7 +68,7 @@ fun BuildProgressScreen(
         if (record != null && record.status == OperationStatus.IN_PROGRESS) {
             var tick = 0
             while (true) {
-                if (tick % 5 == 0) {
+                if (tick % 8 == 0) {
                     onRefreshStatus(record.id)
                 }
                 delay(1000)
@@ -191,7 +191,7 @@ fun BuildProgressScreen(
                                 Text(record.errorMessage, color = palette.error, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 if (record.logsExcerpt.isNotBlank()) {
                                     Text(
-                                        text = record.logsExcerpt.takeLast(1800),
+                                        text = record.logsExcerpt.take(5000),
                                         color = palette.textSecondary,
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp

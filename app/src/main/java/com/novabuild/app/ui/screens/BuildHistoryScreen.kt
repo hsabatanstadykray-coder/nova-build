@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Search
@@ -54,7 +55,8 @@ fun BuildHistoryScreen(
     onBack: () -> Unit,
     onOpenRecord: (BuildRecord) -> Unit,
     onDownloadApk: (BuildRecord) -> Unit,
-    onDeleteRecord: (String) -> Unit
+    onDeleteRecord: (String) -> Unit,
+    onClearHistory: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalNovaPalette.current
@@ -81,7 +83,18 @@ fun BuildHistoryScreen(
 
     NovaBackground {
         Column(modifier = Modifier.fillMaxSize()) {
-            NovaTopBar(title = strings.buildHistory, showBack = true, onBack = onBack)
+            NovaTopBar(
+                title = strings.buildHistory,
+                showBack = true,
+                onBack = onBack,
+                trailingAction = {
+                    if (records.isNotEmpty()) {
+                        IconButton(onClick = onClearHistory) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = strings.clearHistory, tint = palette.error)
+                        }
+                    }
+                }
+            )
 
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
                 OutlinedTextField(

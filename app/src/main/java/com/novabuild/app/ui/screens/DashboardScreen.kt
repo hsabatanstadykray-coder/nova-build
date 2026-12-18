@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Construction
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
@@ -82,7 +83,8 @@ fun DashboardScreen(
     onOpenTools: () -> Unit,
     onOpenThemeCustomizer: () -> Unit,
     onOpenNotifications: () -> Unit,
-    onOpenRecord: (BuildRecord) -> Unit
+    onOpenRecord: (BuildRecord) -> Unit,
+    onClearRecentBuilds: () -> Unit = {}
 ) {
     val palette = LocalNovaPalette.current
     val strings = LocalStrings.current
@@ -326,13 +328,35 @@ fun DashboardScreen(
 
             // Recent Builds
             item {
-                Text(
-                    text = strings.recentBuilds,
-                    color = palette.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    modifier = Modifier.padding(top = 6.dp)
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = strings.recentBuilds,
+                        color = palette.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    if (recentBuilds.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clip(RoundedCornerShape(12.dp)).then(
+                                Modifier.padding(0.dp)
+                            )
+                        ) {
+                            IconButton(onClick = onClearRecentBuilds, modifier = Modifier.size(34.dp)) {
+                                Icon(
+                                    Icons.Rounded.DeleteSweep,
+                                    contentDescription = strings.clearHistory,
+                                    tint = palette.error,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
             if (recentBuilds.isEmpty()) {
                 item {

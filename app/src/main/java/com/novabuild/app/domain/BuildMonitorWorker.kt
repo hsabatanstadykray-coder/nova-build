@@ -49,8 +49,95 @@ class BuildMonitorWorker(
                 )
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork("nova_build_monitor_$recordId", ExistingWorkPolicy.REPLACE, req)
+                .enqueueUniqueWork("nova_build_monitor_$recordId", ExistingWorkPolicy.KEEP, req)
         }
+        fun mapStepsToStages(
+            current: List<BuildStage>,
+            runStatus: String,
+            conclusion: String,
+            steps: List<com.novabuild.app.model.GitHubJobStep>
+        ): List<BuildStage> {
+            fun aggregate(keywords: List<String>, excludeSetup: Boolean = true): StageStatus {
+                val matched = steps.filter { step ->
+                    val n = step.name.lowercase()
+                    val excluded = excludeSetup && n.startsWith("set up")
+                    !excluded && keywords.any { n.contains(it) }
+                }
+                if (matched.isEmpty()) return StageStatus.PENDING
+                return when {
+                    matched.any { it.status == "completed" && it.conclusion == "failure" } -> StageStatus.FAILED
+                    matched.any { it.status == "in_progress" } -> StageStatus.RUNNING
+                    matched.any { it.status == "queued" } -> StageStatus.PENDING
+                    matched.all { it.status == "completed" && it.conclusion == "success" } -> StageStatus.COMPLETED
+                    matched.any { it.conclusion == "cancelled" || it.conclusion == "skipped" } -> StageStatus.COMPLETED
+                    else -> StageStatus.PENDING
+                }
+            }
+
+            val envSteps = steps.filter { step ->
+                val n = step.name.lowercase()
+                (n.startsWith("set up ") && n != "set up job") || n.contains("setup java") || n.contains("setup android") || n.contains("setup gradle") || n.contains("setup flutter")
+            }
+            val envStatus = when {
+                envSteps.isEmpty() -> if (runStatus == "completed") StageStatus.COMPLETED else StageStatus.RUNNING
+                envSteps.any { it.status == "completed" && it.conclusion == "failure" } -> StageStatus.FAILED
+                envSteps.any { it.status == "in_progress" } -> StageStatus.RUNNING
+                envSteps.all { it.status == "completed" } -> StageStatus.COMPLETED
+                envSteps.any { it.status == "queued" } && envSteps.none { it.status == "completed" } ->
+                    if (runStatus == "queued" || runStatus == "in_progress") StageStatus.RUNNING else StageStatus.PENDING
+                else -> StageStatus.RUNNING
+            }
+
+            val depsSteps = steps.filter { step ->
+                val n = step.name.lowercase()
+                n.contains("install dependencies") || n.contains("install npm dependencies") ||
+                    n.contains("dependencies") && !n.contains("build") || n.contains("pub get")
+            }
+            val depsStatus = if (depsSteps.isEmpty()) {
+                when (envStatus) {
+                    StageStatus.COMPLETED -> StageStatus.COMPLETED
+                    StageStatus.FAILED -> StageStatus.PENDING
+                    else -> if (runStatus == "queued") StageStatus.PENDING else StageStatus.PENDING
+                }
+            } else {
+                val st = aggregate(listOf("install dependencies", "install npm dependencies", "pub get", "install flutter dependencies", "dependencies"))
+                if (st == StageStatus.FAILED) StageStatus.FAILED else st
+            }
+
+            val buildStatus = aggregate(listOf("build apk", "build release apk", "build android apk", "assemble", "build with gradle"))
+            val extractStatus = aggregate(listOf("collect apk", "prepare apk", "extract apk", "extract"))
+            val uploadStatus = aggregate(listOf("upload apk", "publish github release", "upload artifact"))
+
+            val runSucceeded = runStatus == "completed" && conclusion == "success"
+            return current.map { stage ->
+                val newStatus = when (stage.id) {
+                    "verify", "prepare", "upload" -> StageStatus.COMPLETED
+                    "env" -> envStatus
+                    "deps" -> if (buildStatus == StageStatus.RUNNING || buildStatus == StageStatus.COMPLETED) StageStatus.COMPLETED else depsStatus
+                    "build" -> if (envStatus == StageStatus.FAILED) StageStatus.PENDING else buildStatus
+                    "extract" -> when {
+                        buildStatus == StageStatus.FAILED -> StageStatus.PENDING
+                        extractStatus != StageStatus.PENDING -> extractStatus
+                        buildStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                    "upload_apk" -> when {
+                        buildStatus == StageStatus.FAILED -> StageStatus.PENDING
+                        uploadStatus != StageStatus.PENDING -> uploadStatus
+                        extractStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                    "ready" -> when {
+                        runSucceeded -> StageStatus.COMPLETED
+                        uploadStatus == StageStatus.COMPLETED -> StageStatus.RUNNING
+                        else -> StageStatus.PENDING
+                    }
+                    else -> stage.status
+                }
+                stage.copy(status = newStatus)
+            }
+        }
+
     }
 
     override suspend fun doWork(): Result {
@@ -69,12 +156,18 @@ class BuildMonitorWorker(
         val notifSettings = prefs.notificationSettingsFlow.first()
         var currentRecord = localStore.records.value.firstOrNull { it.id == recordId } ?: return Result.failure()
 
+        if (currentRecord.status != OperationStatus.IN_PROGRESS) return Result.success()
         var attempts = 0
-        val maxAttempts = 180 // up to ~15 minutes at 5s interval
+        val maxAttempts = 720 // up to ~60 minutes at 5s interval
 
         while (attempts < maxAttempts && !isStopped) {
             attempts++
             try {
+                val latestRecord = localStore.records.value.firstOrNull { it.id == recordId }
+                if (latestRecord == null || latestRecord.status != OperationStatus.IN_PROGRESS) {
+                    return Result.success()
+                }
+                currentRecord = latestRecord
                 var runId = currentRecord.runId
                 if (runId == 0L) {
                     val runs = api.listWorkflowRuns(token, owner, repo, branch)
@@ -96,7 +189,7 @@ class BuildMonitorWorker(
                 if (runId != 0L) {
                     val run = api.getWorkflowRun(token, owner, repo, runId)
                     val jobs = api.listRunJobs(token, owner, repo, runId)
-                    val updatedStages = mapJobsToStages(currentRecord.stages, run.status, run.conclusion, jobs.firstOrNull()?.steps.orEmpty())
+                    val updatedStages = mapStepsToStages(currentRecord.stages, run.status, run.conclusion, jobs.firstOrNull()?.steps.orEmpty())
                     val completedCount = updatedStages.count { it.status == StageStatus.COMPLETED }
                     val progress = ((completedCount * 100) / updatedStages.size.coerceAtLeast(1)).coerceIn(30, 99)
 
@@ -248,7 +341,7 @@ class BuildMonitorWorker(
             } catch (_: Exception) {
                 // Transient network error: keep polling
             }
-            delay(5000L)
+            delay(8000L)
         }
         return Result.success()
     }
@@ -265,71 +358,3 @@ class BuildMonitorWorker(
         )
     }
 
-    private fun mapJobsToStages(
-        current: List<BuildStage>,
-        runStatus: String,
-        conclusion: String,
-        steps: List<com.novabuild.app.model.GitHubJobStep>
-    ): List<BuildStage> {
-        val anyStepRunning = steps.any { it.status == "in_progress" }
-        val completedStepNames = steps.filter { it.status == "completed" && it.conclusion == "success" }
-            .joinToString(" ") { it.name.lowercase() }
-        val runningStepName = steps.firstOrNull { it.status == "in_progress" }?.name.orEmpty().lowercase()
-
-        val envDone = completedStepNames.contains("java") || completedStepNames.contains("flutter") ||
-            completedStepNames.contains("android") || completedStepNames.contains("node")
-        val depsDone = completedStepNames.contains("dependenc") || completedStepNames.contains("pub get") ||
-            completedStepNames.contains("npm")
-        val buildDone = completedStepNames.contains("build") || completedStepNames.contains("assemble") ||
-            completedStepNames.contains("gradle")
-        val extractDone = completedStepNames.contains("collect") || completedStepNames.contains("prepare")
-        val artifactDone = completedStepNames.contains("artifact") || completedStepNames.contains("release")
-
-        return current.map { stage ->
-            when (stage.id) {
-                "verify", "prepare", "upload" -> stage.copy(status = StageStatus.COMPLETED)
-                "env" -> stage.copy(
-                    status = when {
-                        envDone -> StageStatus.COMPLETED
-                        runningStepName.contains("set up") || runningStepName.contains("checkout") || runStatus == "queued" -> StageStatus.RUNNING
-                        else -> if (anyStepRunning) StageStatus.COMPLETED else stage.status
-                    }
-                )
-                "deps" -> stage.copy(
-                    status = when {
-                        depsDone || buildDone -> StageStatus.COMPLETED
-                        runningStepName.contains("dependenc") || runningStepName.contains("pub get") || runningStepName.contains("npm") -> StageStatus.RUNNING
-                        envDone -> StageStatus.RUNNING
-                        else -> StageStatus.PENDING
-                    }
-                )
-                "build" -> stage.copy(
-                    status = when {
-                        buildDone -> StageStatus.COMPLETED
-                        runningStepName.contains("build") || runningStepName.contains("gradle") -> StageStatus.RUNNING
-                        depsDone -> StageStatus.RUNNING
-                        else -> StageStatus.PENDING
-                    }
-                )
-                "extract" -> stage.copy(
-                    status = when {
-                        extractDone || artifactDone -> StageStatus.COMPLETED
-                        runningStepName.contains("collect") || runningStepName.contains("prepare") -> StageStatus.RUNNING
-                        else -> StageStatus.PENDING
-                    }
-                )
-                "upload_apk" -> stage.copy(
-                    status = when {
-                        artifactDone -> StageStatus.COMPLETED
-                        runningStepName.contains("artifact") || runningStepName.contains("release") -> StageStatus.RUNNING
-                        else -> StageStatus.PENDING
-                    }
-                )
-                "ready" -> stage.copy(
-                    status = if (runStatus == "completed" && conclusion == "success") StageStatus.COMPLETED else StageStatus.PENDING
-                )
-                else -> stage
-            }
-        }
-    }
-}
